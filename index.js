@@ -23,15 +23,37 @@ export function isolatedSummaryRequest(options) {
   };
 }
 
-function diagnostic(error) {
+function errorChain(error) {
   const parts = [];
   const seen = new Set();
   for (let current = error; current && !seen.has(current); current = current.cause) {
     seen.add(current);
     if (typeof current.message === 'string') parts.push(current.message);
   }
-  return parts.join(' → ').replace(/gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+/g, '[redacted]').slice(0, 1200);
+  return parts;
 }
+
+function diagnostic(error) {
+  return errorChain(error).join(' → ').replace(/gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+/g, '[redacted]').slice(0, 1200);
+}
+
+function isTransientUpstream(error) {
+  const text = errorChain(error).join(' ').toLowerCase();
+  return /upstream[_\s-]?error|upstream service temporarily unavailable|temporarily unavailable|service unavailable|rate[_\s-]?limit|too many requests|\b429\b|\b502\b|\b503\b|\b504\b|network error|econnreset|etimedout|fetch failed/i.test(text);
+}
+
+export const retry = {
+  delays: [1000, 2000],
+  async wait(ms, signal) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, ms);
+      signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new Error('cancelled'));
+      }, { once: true });
+    });
+  },
+};
 
 export const inject = ['commands', 'compaction', 'llm', 'agents'];
 
@@ -50,25 +72,35 @@ export async function apply(ctx) {
   const handler = invocation => {
     const operation = (async () => {
       if (invocation.rawInput.trim()) return { kind: 'error', text: '用法：/compact（不带参数）' };
-      try {
-        const result = await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId);
-        if (result === null) return { kind: 'success', text: '暂无可压缩的历史，请在对话积累后重试。' };
-        return {
-          kind: 'success',
-          text: `已压缩 ${result.shadowedSeqs.length} 条历史（被替换内容约 ${result.shadowedTokenCount} tokens）。`,
-          sourceEventSeq: result.summarySeq,
-        };
-      } catch (error) {
-        if (invocation.signal.aborted) return { kind: 'error', text: '压缩已取消。' };
-        const messages = {
-          busy: '会话正在运行或已有压缩任务，请等待空闲后再试。',
-          cancelled: '压缩已取消。',
-          changed: '压缩期间所选历史发生变化，请重新发起压缩。',
-          summary: '摘要生成失败，原有历史保留。',
-          commit: '压缩写入未完整完成，请检查会话状态后重试。',
-          persistence: '压缩已完成，但会话保存失败，请检查磁盘或存储服务。',
-        };
-        return { kind: 'error', text: `${messages[error?.code] ?? '压缩失败。'}\n${diagnostic(error)}` };
+      const MAX_ATTEMPTS = 3;
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+        try {
+          const result = await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId);
+          if (result === null) return { kind: 'success', text: '暂无可压缩的历史，请在对话积累后重试。' };
+          return {
+            kind: 'success',
+            text: `已压缩 ${result.shadowedSeqs.length} 条历史（被替换内容约 ${result.shadowedTokenCount} tokens）。${attempt > 1 ? `（第 ${attempt} 次尝试成功）` : ''}`,
+            sourceEventSeq: result.summarySeq,
+          };
+        } catch (error) {
+          if (invocation.signal.aborted) return { kind: 'error', text: '压缩已取消。' };
+          const transient = error?.code === 'summary' && isTransientUpstream(error);
+          if (transient && attempt <= retry.delays.length) {
+            await retry.wait(retry.delays[attempt - 1], invocation.signal);
+            continue;
+          }
+          const messages = {
+            busy: '会话正在运行或已有压缩任务，请等待空闲后再试。',
+            cancelled: '压缩已取消。',
+            changed: '压缩期间所选历史发生变化，请重新发起压缩。',
+            summary: transient
+              ? '摘要服务暂时不可用，已重试仍失败；原有历史完整保留。'
+              : '摘要生成失败，原有历史保留。',
+            commit: '压缩写入未完整完成，请检查会话状态后重试。',
+            persistence: '压缩已完成，但会话保存失败，请检查磁盘或存储服务。',
+          };
+          return { kind: 'error', text: `${messages[error?.code] ?? '压缩失败。'}\n${diagnostic(error)}` };
+        }
       }
     })();
     active.add(operation);

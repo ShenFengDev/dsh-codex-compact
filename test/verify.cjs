@@ -200,6 +200,34 @@ async function main() {
     assert.equal(summaries, 1);
     console.log('PASS cancelled invocation does not summarize');
 
+    const originalWait = compactModule.retry.wait;
+    compactModule.retry.wait = async () => {};
+    let transientAttempts = 0;
+    const originalStream = FixtureAdapter.prototype.stream;
+    FixtureAdapter.prototype.stream = async function* (options) {
+      transientAttempts += 1;
+      if (transientAttempts < 3) {
+        options.signal?.throwIfAborted();
+        yield { type: 'error', failure: { message: 'upstream_error: Upstream service temporarily unavailable' } };
+        return;
+      }
+      yield* originalStream.call(this, options);
+    };
+    const fillHistory = () => session.append('user/message', userMessage('Additional history for the transient retry fixture. '.repeat(400)), placement);
+    try {
+      fillHistory();
+      fillHistory();
+      const retried = await execute('/compact');
+      if (retried.kind !== 'success') console.error(retried.text);
+      assert.equal(retried.kind, 'success');
+      assert.match(retried.text, /第 3 次尝试成功/);
+      assert.equal(transientAttempts, 3);
+    } finally {
+      FixtureAdapter.prototype.stream = originalStream;
+      compactModule.retry.wait = originalWait;
+    }
+    console.log('PASS transient upstream summary errors are retried');
+
     const nextSession = ctx.sessions.create(randomUUID());
     const nextAgent = { ...agent, id: nextSession.id, session: nextSession };
     const nextScope = scopeModule.createScope(presetContext, nextAgent, { parent: presetKey });
