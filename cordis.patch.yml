@@ -1,0 +1,15 @@
+- id: compaction-basic
+  disabled: true
+
+- id: command-compact
+  disabled: true
+
+- insert:
+    - id: codex-compact-backend
+      name: '@deepseek-ai/dsh-compaction-basic'
+      config:
+        auto: false
+        maxTokens: 8192
+
+    - id: codex-compact-command
+      name: 'dsh-codex-compact'
