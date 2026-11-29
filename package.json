@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-compact",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "在 DeepSeek Harness 中启用 Codex 风格的 /compact 压缩与 /new 新会话。",
@@ -32,6 +32,7 @@
         "@deepseek-ai/dsh-client-ui-commands",
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller",
         "@deepseek-ai/dsh-client-locale"
       ]
     }

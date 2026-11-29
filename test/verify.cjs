@@ -38,12 +38,17 @@ async function main() {
   assert.equal(manifest.dsh.client.platform, 'web');
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-commands'));
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-workspace'));
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-workspace-controller'));
   const clientSource = fs.readFileSync(path.join(root, 'client.js'), 'utf8');
   new Function(clientSource.replace(/^window\.__ModuleLoader__\.load\(/, 'return (').replace(/\);\s*$/, ')'));
   assert.match(clientSource, /name: 'new'/);
+  assert.match(clientSource, /inject: \[[^\]]*'remote\.commands'/);
+  assert.match(clientSource, /inject: \[[^\]]*'workspaces'/);
   assert.match(clientSource, /commands\.execute\(sourceId, '\/compact'/);
-  assert.match(clientSource, /forkSession\(sourceId\)/);
+  assert.match(clientSource, /sessions\.fork\(\{ sessionId: sourceId, increaseTitle: false \}\)/);
+  assert.doesNotMatch(clientSource, /uiWorkspace\.forkSession\(sourceId\)/);
   assert.match(clientSource, /openSession\(childId\)/);
+  assert.match(clientSource, /workspaces\.archiveSession\(sourceId, \{ stopActivity: true \}\)/);
   console.log('PASS bundle manifest, patch, locales, client /new contract and self-contained icon');
 
   const [{ Context }, sessionModule, projectionModule, meterModule, llmModule, basicModule, commandModule, compactModule, agentModule, scopeModule, nativeCommand] = await Promise.all([
