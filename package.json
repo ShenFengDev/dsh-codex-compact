@@ -1,20 +1,22 @@
 {
   "name": "dsh-codex-compact",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "在 DeepSeek Harness 中启用 Codex 风格的 /compact 手动上下文压缩。",
+  "description": "在 DeepSeek Harness 中启用 Codex 风格的 /compact 压缩与 /new 新会话。",
   "license": "MIT",
   "engines": {
     "dsh": "^0.2.3-alpha.2"
   },
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg"
@@ -22,6 +24,16 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-commands",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-locale"
+      ]
     }
   }
 }

@@ -28,11 +28,23 @@ async function main() {
   for (const locale of ['zh', 'en']) {
     const metadata = JSON.parse(fs.readFileSync(path.join(root, 'locale', locale + '.json'), 'utf8')).meta;
     assert.ok(metadata.title && metadata.description.includes('/compact'));
+    assert.ok(metadata.description.includes('/new'));
   }
   const icon = fs.readFileSync(path.join(root, 'icon.svg'), 'utf8');
   assert.ok(icon.includes('viewBox="0 0 36 36"'));
   assert.ok(!/<(?:script|image|foreignObject|text)\b|\bon\w+\s*=/i.test(icon));
-  console.log('PASS bundle manifest, patch, locales and self-contained icon');
+  assert.equal(manifest.exports['./client'], './client.js');
+  assert.ok(manifest.files.includes('client.js'));
+  assert.equal(manifest.dsh.client.platform, 'web');
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-commands'));
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-workspace'));
+  const clientSource = fs.readFileSync(path.join(root, 'client.js'), 'utf8');
+  new Function(clientSource.replace(/^window\.__ModuleLoader__\.load\(/, 'return (').replace(/\);\s*$/, ')'));
+  assert.match(clientSource, /name: 'new'/);
+  assert.match(clientSource, /commands\.execute\(sourceId, '\/compact'/);
+  assert.match(clientSource, /forkSession\(sourceId\)/);
+  assert.match(clientSource, /openSession\(childId\)/);
+  console.log('PASS bundle manifest, patch, locales, client /new contract and self-contained icon');
 
   const [{ Context }, sessionModule, projectionModule, meterModule, llmModule, basicModule, commandModule, compactModule, agentModule, scopeModule, nativeCommand] = await Promise.all([
     load('@deepseek-ai/cordis'),
