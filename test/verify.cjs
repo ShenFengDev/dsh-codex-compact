@@ -34,7 +34,7 @@ async function main() {
   assert.ok(!/<(?:script|image|foreignObject|text)\b|\bon\w+\s*=/i.test(icon));
   console.log('PASS bundle manifest, patch, locales and self-contained icon');
 
-  const [{ Context }, sessionModule, projectionModule, meterModule, llmModule, basicModule, commandModule, compactModule] = await Promise.all([
+  const [{ Context }, sessionModule, projectionModule, meterModule, llmModule, basicModule, commandModule, compactModule, agentModule, scopeModule, nativeCommand] = await Promise.all([
     load('@deepseek-ai/cordis'),
     load('@deepseek-ai/dsh-session'),
     load('@deepseek-ai/dsh-session-projection'),
@@ -43,6 +43,9 @@ async function main() {
     load(backend.name),
     load('@deepseek-ai/dsh-commands'),
     import(pathToFileURL(path.join(root, 'index.js')).href),
+    load('@deepseek-ai/dsh-agent'),
+    load('@deepseek-ai/dsh-scope'),
+    load('@deepseek-ai/dsh-command-compact'),
   ]);
   let summaries = 0;
   let captured;
@@ -56,6 +59,13 @@ async function main() {
       yield { type: 'finish', reason: { kind: 'stop' } };
     }
   }
+  let beforeSummary;
+  class TestEngine extends basicModule.BasicCompactionEngine {
+    async summarize(...args) {
+      if (beforeSummary) await beforeSummary();
+      return super.summarize(...args);
+    }
+  }
   const ctx = new Context();
   await ctx.plugin(sessionModule.SessionStore);
   await ctx.plugin(projectionModule.SessionProjectionRegistry);
@@ -63,18 +73,26 @@ async function main() {
   await ctx.plugin(llmModule.LlmRuntime ?? llmModule.default);
   await ctx.plugin(commandModule.CommandRuntime ?? commandModule.default);
   ctx.llm.registerAdapter(['fixture'], new FixtureAdapter());
-  await ctx.plugin(basicModule.BasicCompactionEngine, backend.config);
-  await ctx.plugin(compactModule);
+  await ctx.plugin(TestEngine, backend.config);
+  await ctx.plugin(agentModule.AgentRegistry);
+  const presetKey = {};
+  const preset = scopeModule.createScope(ctx, presetKey);
+  const presetContext = preset.ctx.isolate('compaction');
+  await presetContext.plugin(basicModule.BasicCompactionEngine);
+  await presetContext.plugin(nativeCommand);
+  let presetBackend;
+  await presetContext.plugin({ inject: ['compaction'], apply(child) { presetBackend = child.compaction; } });
+  let plugin;
   try {
     assert.ok(ctx.compaction, 'backend activation');
     assert.equal(ctx.compaction.config.auto, false);
     const events = [];
-    ctx.on('session/event', (owner, event) => { events.push(event); });
     const session = ctx.sessions.create(randomUUID());
+    ctx.on('session/event', (owner, event) => { if (owner === session) events.push(event); });
     const controller = new AbortController();
     let busy = false;
     const agent = {
-      ctx,
+      id: session.id,
       session,
       options: { provider: 'fixture', model: 'offline' },
       runMaintenance(task) {
@@ -83,7 +101,17 @@ async function main() {
         return Promise.resolve().then(() => task(new AbortController().signal)).finally(() => { busy = false; });
       },
     };
+    const agentScope = scopeModule.createScope(presetContext, agent, { parent: presetKey });
+    agent.ctx = agentScope.ctx;
+    await ctx.agents.register(agent);
+    assert.equal(ctx.commands.find(agent, 'compact').description, 'Compact older conversation history');
+    assert.equal(presetBackend.config.maxTokens, 65536);
+    plugin = ctx.plugin(compactModule);
+    await plugin;
     assert.equal(ctx.commands.list(agent).filter(item => item.name === 'compact').length, 1);
+    assert.match(ctx.commands.find(agent, 'compact').description, /压缩较早/);
+    assert.equal(presetBackend.config.maxTokens, 65536);
+    console.log('PASS existing agent command shadows isolated preset without changing its backend');
     const execute = async line => (await ctx.commands.execute(agent, line, [], controller.signal)).result;
     const empty = await execute('/compact');
     assert.equal(empty.kind, 'success');
@@ -134,6 +162,8 @@ async function main() {
     assert.equal(result.kind, 'success');
     assert.match(result.text, /^已压缩 /);
     assert.equal(summaries, 1);
+    assert.equal(captured.maxTokens, 8192);
+    assert.equal(events.find(event => event.seq === result.sourceEventSeq).data.maxTokens, 8192);
     assert.notEqual(captured.sessionId, session.id);
     assert.deepEqual(captured.messages.map(message => message.role), ['system', 'user']);
     assert.equal(session.surface.nodes[0], system.seq);
@@ -152,6 +182,56 @@ async function main() {
     await assert.rejects(ctx.commands.execute(agent, '/compact', [], aborted.signal), /fixture cancellation/);
     assert.equal(summaries, 1);
     console.log('PASS cancelled invocation does not summarize');
+
+    const nextSession = ctx.sessions.create(randomUUID());
+    const nextAgent = { ...agent, id: nextSession.id, session: nextSession };
+    const nextScope = scopeModule.createScope(presetContext, nextAgent, { parent: presetKey });
+    nextAgent.ctx = nextScope.ctx;
+    const removeNext = await ctx.agents.register(nextAgent);
+    assert.match(ctx.commands.find(nextAgent, 'compact').description, /压缩较早/);
+    const nextEmpty = await ctx.commands.execute(nextAgent, '/compact', [], controller.signal);
+    assert.match(nextEmpty.result.text, /暂无可压缩/);
+    await removeNext();
+    assert.equal(ctx.commands.find(nextAgent, 'compact').description, 'Compact older conversation history');
+    console.log('PASS new agent attachment and disposed-agent command cleanup');
+
+    await plugin.dispose();
+    assert.equal(ctx.commands.find(agent, 'compact').description, 'Compact older conversation history');
+    assert.equal(presetBackend.config.maxTokens, 65536);
+    plugin = ctx.plugin(compactModule);
+    await plugin;
+    assert.match(ctx.commands.find(agent, 'compact').description, /压缩较早/);
+    console.log('PASS plugin unload restores preset command and reload reattaches existing agents');
+
+    session.append('user/message', userMessage('Retain in-flight compaction until its isolated request completes. '.repeat(200)), placement);
+    session.append('user/message', userMessage('Latest tail.'), placement);
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    beforeSummary = async () => { entered.resolve(); await release.promise; };
+    const running = execute('/compact');
+    await entered.promise;
+    const removed = Promise.withResolvers();
+    const stopWatching = ctx.on('commands/change', () => {
+      if (ctx.commands.find(agent, 'compact')?.description === 'Compact older conversation history') removed.resolve();
+    });
+    let unloaded = false;
+    const stopping = plugin.dispose().then(() => { unloaded = true; });
+    try {
+      await removed.promise;
+      assert.equal(unloaded, false);
+    } finally {
+      release.resolve();
+      stopWatching();
+    }
+    const drained = await running;
+    await stopping;
+    beforeSummary = undefined;
+    assert.equal(drained.kind, 'success');
+    assert.match(drained.text, /^已压缩 /);
+    assert.equal(captured.maxTokens, 8192);
+    assert.deepEqual(captured.messages.map(message => message.role), ['system', 'user']);
+    assert.equal(ctx.commands.find(agent, 'compact').description, 'Compact older conversation history');
+    console.log('PASS unload drains an active summary before removing request isolation');
   } finally {
     await ctx.fiber.dispose();
   }

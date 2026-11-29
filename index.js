@@ -33,12 +33,12 @@ function diagnostic(error) {
   return parts.join(' → ').replace(/gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+/g, '[redacted]').slice(0, 1200);
 }
 
-export const inject = ['commands', 'compaction', 'llm'];
+export const inject = ['commands', 'compaction', 'llm', 'agents'];
 
-export function apply(ctx) {
+export async function apply(ctx) {
   const isolated = new WeakSet();
   const active = new Set();
-  ctx.on('llm/stream', async function* (options, next) {
+  const interceptSummary = async function* (options, next) {
     if (options.purpose !== 'compaction' || isolated.has(options)) {
       yield* next();
       return;
@@ -46,7 +46,7 @@ export function apply(ctx) {
     const request = isolatedSummaryRequest(options);
     isolated.add(request);
     yield* ctx.llm.stream(request);
-  });
+  };
   const handler = invocation => {
     const operation = (async () => {
       if (invocation.rawInput.trim()) return { kind: 'error', text: '用法：/compact（不带参数）' };
@@ -75,13 +75,54 @@ export function apply(ctx) {
     void operation.then(() => active.delete(operation), () => active.delete(operation));
     return operation;
   };
+  const definition = {
+    definitionId: '@deepseek-ai/dsh-command-compact',
+    name: 'compact',
+    description: '压缩较早的对话为工作摘要，保留当前会话',
+    handler,
+  };
+  const mounts = new Map();
+  const cleanups = new Set();
+  const disposeMount = fiber => {
+    const operation = (async () => {
+      await fiber.dispose();
+      while (fiber.inertia) await fiber.inertia;
+    })();
+    cleanups.add(operation);
+    void operation.then(() => cleanups.delete(operation), () => cleanups.delete(operation));
+    return operation;
+  };
+  const attach = async agent => {
+    if (mounts.has(agent) || ctx.agents.get(agent.id) !== agent) return;
+    const fiber = agent.ctx.plugin({
+      name: 'codex-compact-scoped-command',
+      inject: ['commands'],
+      apply(child) { child.commands.register(definition); },
+    });
+    mounts.set(agent, fiber);
+    try {
+      await fiber;
+    } catch (error) {
+      mounts.delete(agent);
+      await disposeMount(fiber);
+      throw error;
+    }
+  };
   ctx.effect(function* () {
+    yield ctx.on('llm/stream', interceptSummary);
     yield async () => { await Promise.allSettled(active); };
-    yield ctx.commands.register({
-      definitionId: '@deepseek-ai/dsh-command-compact',
-      name: 'compact',
-      description: '压缩较早的对话为工作摘要，保留当前会话',
-      handler,
+    yield ctx.commands.register(definition);
+    yield async () => {
+      const disposals = [...mounts.values()].map(disposeMount);
+      mounts.clear();
+      await Promise.all([...disposals, ...cleanups]);
+    };
+    yield ctx.on('agent/created', ({ agent }) => attach(agent));
+    yield ctx.on('agent/disposed', async ({ agent }) => {
+      const fiber = mounts.get(agent);
+      mounts.delete(agent);
+      if (fiber) await disposeMount(fiber);
     });
   });
+  for (const agent of ctx.agents.list()) await attach(agent);
 }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-compact",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "在 DeepSeek Harness 中启用 Codex 风格的 /compact 手动上下文压缩。",
