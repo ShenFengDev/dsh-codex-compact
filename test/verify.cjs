@@ -39,17 +39,18 @@ async function main() {
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-commands'));
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-workspace'));
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-workspace-controller'));
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-renderer'));
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-remotes'));
   const clientSource = fs.readFileSync(path.join(root, 'client.js'), 'utf8');
-  new Function(clientSource.replace(/^window\.__ModuleLoader__\.load\(/, 'return (').replace(/\);\s*$/, ')'));
-  assert.match(clientSource, /name: 'new'/);
-  assert.match(clientSource, /inject: \[[^\]]*'remote\.commands'/);
-  assert.match(clientSource, /inject: \[[^\]]*'workspaces'/);
-  assert.match(clientSource, /commands\.execute\(sourceId, '\/compact'/);
-  assert.match(clientSource, /sessions\.fork\(\{ sessionId: sourceId, increaseTitle: false \}\)/);
-  assert.doesNotMatch(clientSource, /uiWorkspace\.forkSession\(sourceId\)/);
-  assert.match(clientSource, /openSession\(childId\)/);
-  assert.match(clientSource, /workspaces\.archiveSession\(sourceId, \{ stopActivity: true \}\)/);
-  console.log('PASS bundle manifest, patch, locales, client /new contract and self-contained icon');
+  await verifyClientRuntime(clientSource);
+  const hostSource = fs.readFileSync(path.join(root, 'index.js'), 'utf8');
+  assert.match(hostSource, /SUMMARY_BUDGET/);
+  assert.match(hostSource, /budgetForWindow/);
+  assert.match(hostSource, /omitted for compaction/);
+  assert.match(hostSource, /summaryRoutes/);
+  assert.match(hostSource, /isolated\.add\(effective\)/);
+  assert.match(hostSource, /arg\.slice\(0, at\)/);
+  console.log('PASS bundle manifest, patch, locales, client panel/store/decorate runtime and self-contained icon');
 
   const [{ Context }, sessionModule, projectionModule, meterModule, llmModule, basicModule, commandModule, compactModule, agentModule, scopeModule, nativeCommand] = await Promise.all([
     load('@deepseek-ai/cordis'),
@@ -138,7 +139,7 @@ async function main() {
 
     const usage = await execute('/compact extra');
     assert.equal(usage.kind, 'error');
-    assert.match(usage.text, /不带参数/);
+    assert.match(usage.text, /provider:供应商 model:模型名/);
     assert.equal(summaries, 0);
     console.log('PASS argument validation without a model request');
 
@@ -158,7 +159,7 @@ async function main() {
     const before = ctx.tokenMeter.measure(session).totalTokens;
     const isolated = compactModule.isolatedSummaryRequest({
       purpose: 'compaction', provider: 'fixture', model: 'offline', sessionId: session.id,
-      signal: controller.signal, tools: [], toolHistory: {},
+      signal: controller.signal, tools: [], toolHistory: {}, reasoningEffort: 'high', adapterDefaults: { maxTokens: true },
       messages: [llmModule.createSystemMessage('System'),
         { role: 'assistant', content: [{ type: 'text', text: 'Earlier work' }] },
         { role: 'tool', source: { kind: 'tool', callId: 'call-a' }, content: [{ type: 'text', text: 'Tool output' }] },
@@ -170,11 +171,26 @@ async function main() {
     assert.deepEqual(isolated.messages.map(message => message.role), ['system', 'user']);
     assert.equal(isolated.tools, undefined);
     assert.equal(isolated.toolHistory, undefined);
+    assert.equal(isolated.reasoningEffort, undefined);
+    assert.equal(isolated.adapterDefaults, undefined);
+    const smallBudget = compactModule.budgetForWindow(32768, 8192, 1000);
+    assert.ok(smallBudget.transcriptChars < 40000);
+    assert.ok(smallBudget.messageChars < smallBudget.transcriptChars);
     assert.match(JSON.stringify(isolated.messages), /Earlier work/);
     assert.match(JSON.stringify(isolated.messages), /Tool output/);
     assert.match(JSON.stringify(isolated.messages), /call-a/);
     assert.match(JSON.stringify(isolated.messages), /call-b/);
-    assert.ok(isolated.messages[1].content.some(block => block.type === 'image' && block.ref === 'fixture-image'));
+    assert.match(JSON.stringify(isolated.messages), /\[image omitted for compaction/);
+    const truncated = compactModule.isolatedSummaryRequest({
+      purpose: 'compaction', provider: 'fixture', model: 'offline', sessionId: session.id,
+      signal: controller.signal, tools: [], toolHistory: {},
+      messages: [llmModule.createSystemMessage('System'),
+        { role: 'user', content: [{ type: 'text', text: 'KEEP-TAIL ' + 'X'.repeat(200000) }] },
+        { role: 'user', content: [{ type: 'text', text: 'Summarize only' }] }],
+    }, { transcriptChars: 1000, messageChars: 500 });
+    assert.ok(JSON.stringify(truncated.messages).length < 5000);
+    assert.match(JSON.stringify(truncated.messages), /truncated for compaction/);
+    assert.match(JSON.stringify(truncated.messages), /KEEP-TAIL/);
     const result = await execute('/compact');
     assert.equal(result.kind, 'success');
     assert.match(result.text, /^已压缩 /);
@@ -194,13 +210,24 @@ async function main() {
     assert.deepEqual(restored.surface.nodes, session.surface.nodes);
     console.log(`PASS real native transaction, preserved system/tail and original log, replay: ${before} -> ${after} estimated tokens`);
 
+    session.append('user/message', userMessage('A second span to summarize with an explicit model override. '.repeat(300)), placement);
+    const beforeOverrideSummaries = summaries;
+    const overridden = await execute('/compact provider:fixture model:chosen-model');
+    assert.equal(overridden.kind, 'success');
+    assert.equal(summaries, beforeOverrideSummaries + 1);
+    assert.equal(captured.provider, 'fixture');
+    assert.equal(captured.model, 'chosen-model');
+    assert.equal(JSON.stringify(captured.messages).match(/<conversation-transcript>/g)?.length, 1);
+    console.log('PASS explicit summary model override routes once without double-wrapping');
+
     const aborted = new AbortController();
     aborted.abort(new Error('fixture cancellation'));
     await assert.rejects(ctx.commands.execute(agent, '/compact', [], aborted.signal), /fixture cancellation/);
-    assert.equal(summaries, 1);
+    assert.equal(summaries, 2);
     console.log('PASS cancelled invocation does not summarize');
 
     const originalWait = compactModule.retry.wait;
+    const originalDelays = compactModule.retry.delays;
     compactModule.retry.wait = async () => {};
     let transientAttempts = 0;
     const originalStream = FixtureAdapter.prototype.stream;
@@ -222,9 +249,25 @@ async function main() {
       assert.equal(retried.kind, 'success');
       assert.match(retried.text, /第 3 次尝试成功/);
       assert.equal(transientAttempts, 3);
+
+      // Verify retry ceiling honors custom retry.delays lengths without returning undefined
+      compactModule.retry.delays = [0, 0, 0];
+      transientAttempts = 0;
+      FixtureAdapter.prototype.stream = async function* (options) {
+        transientAttempts += 1;
+        options.signal?.throwIfAborted();
+        yield { type: 'error', failure: { message: 'pi-ai stream idle timeout after 300000ms' } };
+      };
+      fillHistory();
+      fillHistory();
+      const exhausted = await execute('/compact');
+      assert.equal(exhausted.kind, 'error');
+      assert.match(exhausted.text, /摘要服务暂时不可用/);
+      assert.equal(transientAttempts, 4);
     } finally {
       FixtureAdapter.prototype.stream = originalStream;
       compactModule.retry.wait = originalWait;
+      compactModule.retry.delays = originalDelays;
     }
     console.log('PASS transient upstream and pi-ai idle timeout errors are retried');
 
@@ -280,6 +323,248 @@ async function main() {
   } finally {
     await ctx.fiber.dispose();
   }
+}
+
+async function verifyClientRuntime(clientSource) {
+  const vm = require('node:vm');
+  const storage = new Map();
+  const fakeWindow = {
+    localStorage: {
+      getItem: key => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, val) => { storage.set(key, String(val)); },
+      removeItem: key => { storage.delete(key); },
+    },
+    __ModuleLoader__: {
+      loaded: null,
+      load(entry) { this.loaded = entry; },
+    },
+  };
+  vm.runInNewContext(clientSource, { window: fakeWindow });
+  assert.equal(fakeWindow.__ModuleLoader__.loaded?.id, 'dsh-codex-compact');
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useMemo: fn => fn(),
+    useSyncExternalStore: (_sub, get) => get(),
+  };
+  const pluginDef = fakeWindow.__ModuleLoader__.loaded.factory(id => {
+    if (id === 'react') return fakeReact;
+    throw new Error('Unexpected client require: ' + id);
+  });
+  const declared = new Set(pluginDef.inject);
+  for (const req of ['commandUi', 'uiWorkspace', 'sessions', 'workspaces', 'remote', 'remote.commands', 'remote.session', 'slots', 'locale']) {
+    assert.ok(declared.has(req), `client inject missing ${req}`);
+  }
+
+  const effects = [];
+  const commandsExecuted = [];
+  const forked = [];
+  const opened = [];
+  const archived = [];
+  const pinned = [];
+  const notices = [];
+  let pinnedSourceIds = [];
+  const remoteListeners = new Map();
+  const ctxListeners = new Map();
+  let registeredNew = null;
+  let decoratedCompact = null;
+  const registeredSlots = [];
+  let forkShouldFailUnavailable = false;
+  let pinShouldFail = false;
+  let archiveShouldFail = false;
+  let catalogShouldFail = false;
+
+  const remoteProxy = new Proxy({}, {
+    get(_, prop) {
+      if (prop === '$on') {
+        return (event, fn) => {
+          if (!remoteListeners.has(event)) remoteListeners.set(event, new Set());
+          remoteListeners.get(event).add(fn);
+          return () => { remoteListeners.get(event).delete(fn); };
+        };
+      }
+      const key = `remote.${String(prop)}`;
+      if (!declared.has(key)) throw new Error(`cannot get property "${key}" without inject`);
+      if (prop === 'commands') {
+        return {
+          execute: async (sessionId, line, attachments) => {
+            commandsExecuted.push({ sessionId, line, attachments });
+            return { ok: true, value: { result: { kind: 'success' } } };
+          },
+        };
+      }
+      if (prop === 'session') {
+        return {
+          modelCatalog: async () => (catalogShouldFail
+            ? { ok: false, error: { code: 'catalog/down', message: 'catalog unavailable' } }
+            : {
+              ok: true,
+              value: {
+                groups: [{ id: 'p1', name: 'Provider One', models: [{ id: 'm1', name: 'Model One' }] }],
+              },
+            }),
+        };
+      }
+      return {};
+    },
+  });
+
+  const ctx = {
+    effect: fn => {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') effects.push(cleanup);
+      return cleanup;
+    },
+    on: (event, fn) => {
+      if (!ctxListeners.has(event)) ctxListeners.set(event, new Set());
+      ctxListeners.get(event).add(fn);
+      return () => { ctxListeners.get(event).delete(fn); };
+    },
+    locale: {
+      register: () => () => {},
+      bind: () => key => key,
+    },
+    commandUi: {
+      register: def => { registeredNew = def; return () => {}; },
+      decorate: def => { decoratedCompact = def; return () => {}; },
+    },
+    sessions: {
+      fork: async opts => {
+        if (forkShouldFailUnavailable) {
+          const err = new Error('session "s1" has no completed turn to fork from');
+          err.rpcError = { code: 'session/fork-unavailable' };
+          throw err;
+        }
+        forked.push(opts);
+        return 'child-1';
+      },
+      scope: id => ({
+        get: key => (key === 'conversation' ? { input: { for: () => ({ notify: (kind, text) => notices.push({ id, kind, text }) }) } } : undefined),
+      }),
+    },
+    uiWorkspace: {
+      openSession: id => opened.push(id),
+    },
+    workspaces: {
+      list: { getSnapshot: () => ({ pinnedSessionIds: pinnedSourceIds }) },
+      pinSession: async id => {
+        if (pinShouldFail) throw new Error('pin failed');
+        pinned.push(id);
+      },
+      archiveSession: async (id, opts) => {
+        if (archiveShouldFail) throw new Error('archive failed');
+        archived.push({ id, opts });
+      },
+    },
+    slots: {
+      inject: (_name, fn) => fn(),
+      register: (meta, component) => {
+        registeredSlots.push({ meta, component });
+        return () => {};
+      },
+    },
+    remote: remoteProxy,
+  };
+
+  pluginDef.apply(ctx);
+  await new Promise(resolve => setImmediate(resolve));
+
+  const mainSlot = registeredSlots.find(s => s.meta.name === 'main');
+  const sidebarSlot = registeredSlots.find(s => s.meta.name === 'sidebar.panellist');
+  assert.ok(mainSlot && sidebarSlot, 'expected both main and sidebar.panellist slots');
+  const panelProps = mainSlot.meta.inject();
+  let storeNotified = 0;
+  const unsubStore = panelProps.store.subscribe(() => { storeNotified += 1; });
+  assert.equal(panelProps.store.getSnapshot().status, 'ready');
+  assert.equal(panelProps.store.getSnapshot().models.groups[0].models[0].id, 'm1');
+  assert.equal(decoratedCompact.available(), false);
+
+  panelProps.onSelect({ provider: 'p1', model: 'm1' });
+  assert.equal(storeNotified, 1);
+  assert.deepEqual({ ...panelProps.store.getSnapshot().selected }, { provider: 'p1', model: 'm1' });
+  assert.equal(decoratedCompact.available(), true);
+
+  // Verify panel component renders cleanly with fakeReact
+  const rendered = mainSlot.component({ ...panelProps });
+  assert.equal(rendered.type, 'div');
+
+  // Verify direct /compact decoration executes with selected model
+  decoratedCompact.ui.run({ sessionId: 's1' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commandsExecuted.at(-1).line, '/compact provider:p1 model:m1');
+
+  // Verify /new uses selected model, forks without title suffix, opens child,
+  // inherits the source pin state, and archives source.
+  pinnedSourceIds = ['s1'];
+  registeredNew.ui.run({ sessionId: 's1' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commandsExecuted.at(-1).line, '/compact provider:p1 model:m1');
+  assert.equal(JSON.stringify(forked), JSON.stringify([{ sessionId: 's1', increaseTitle: false }]));
+  assert.equal(JSON.stringify(opened), JSON.stringify(['child-1']));
+  assert.equal(JSON.stringify(pinned), JSON.stringify(['child-1']));
+  assert.equal(JSON.stringify(archived), JSON.stringify([{ id: 's1', opts: { stopActivity: true } }]));
+
+  // Verify an unpinned source does not pin the child
+  pinnedSourceIds = [];
+  registeredNew.ui.run({ sessionId: 's1' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(JSON.stringify(pinned), JSON.stringify(['child-1']));
+
+  // Verify friendly message when fork has no completed turn
+  forkShouldFailUnavailable = true;
+  registeredNew.ui.run({ sessionId: 's1' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(notices.at(-1)?.id, 's1');
+  assert.equal(notices.at(-1)?.text, 'command.new.noCompletedTurn');
+  forkShouldFailUnavailable = false;
+
+  // Verify post-openSession pin failure notifies child-1 and still archives s1
+  const archivedCountBefore = archived.length;
+  pinnedSourceIds = ['s1'];
+  pinShouldFail = true;
+  registeredNew.ui.run({ sessionId: 's1' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(notices.at(-1)?.id, 'child-1');
+  assert.equal(notices.at(-1)?.text, 'command.new.pinFailedpin failed');
+  assert.equal(archived.length, archivedCountBefore + 1);
+  pinShouldFail = false;
+  pinnedSourceIds = [];
+
+  // Verify post-openSession archive failure notifies child-1 rather than s1
+  archiveShouldFail = true;
+  registeredNew.ui.run({ sessionId: 's1' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(notices.at(-1)?.id, 'child-1');
+  assert.equal(notices.at(-1)?.text, 'archive failed');
+  archiveShouldFail = false;
+
+  // Verify catalog failure enters error state and recovers via onReload
+  catalogShouldFail = true;
+  panelProps.onReload();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panelProps.store.getSnapshot().status, 'error');
+  assert.equal(panelProps.store.getSnapshot().error, 'catalog unavailable');
+  catalogShouldFail = false;
+  panelProps.onReload();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panelProps.store.getSnapshot().status, 'ready');
+
+  // Verify clearing selection restores default /compact behavior
+  panelProps.onSelect(null);
+  assert.equal(panelProps.store.getSnapshot().selected, null);
+  assert.equal(decoratedCompact.available(), false);
+  unsubStore();
+
+  // Verify remote/ctx listeners clean up on disposal
+  for (const cleanup of effects) cleanup();
+  for (const set of remoteListeners.values()) assert.equal(set.size, 0);
+  for (const set of ctxListeners.values()) assert.equal(set.size, 0);
 }
 
 main().catch(error => {
