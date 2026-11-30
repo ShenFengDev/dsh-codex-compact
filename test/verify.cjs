@@ -208,7 +208,7 @@ async function main() {
       transientAttempts += 1;
       if (transientAttempts < 3) {
         options.signal?.throwIfAborted();
-        yield { type: 'error', failure: { message: 'upstream_error: Upstream service temporarily unavailable' } };
+        yield { type: 'error', failure: { message: 'pi-ai stream idle timeout after 300000ms' } };
         return;
       }
       yield* originalStream.call(this, options);
@@ -226,7 +226,7 @@ async function main() {
       FixtureAdapter.prototype.stream = originalStream;
       compactModule.retry.wait = originalWait;
     }
-    console.log('PASS transient upstream summary errors are retried');
+    console.log('PASS transient upstream and pi-ai idle timeout errors are retried');
 
     const nextSession = ctx.sessions.create(randomUUID());
     const nextAgent = { ...agent, id: nextSession.id, session: nextSession };

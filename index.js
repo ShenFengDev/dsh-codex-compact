@@ -39,7 +39,7 @@ function diagnostic(error) {
 
 function isTransientUpstream(error) {
   const text = errorChain(error).join(' ').toLowerCase();
-  return /upstream[_\s-]?error|upstream service temporarily unavailable|temporarily unavailable|service unavailable|rate[_\s-]?limit|too many requests|\b429\b|\b502\b|\b503\b|\b504\b|network error|econnreset|etimedout|fetch failed/i.test(text);
+  return /upstream[_\s-]?error|upstream service temporarily unavailable|temporarily unavailable|service unavailable|rate[_\s-]?limit|too many requests|\b429\b|\b502\b|\b503\b|\b504\b|network error|econnreset|etimedout|fetch failed|stream[_\s-]*idle[_\s-]*timeout|idle[_\s-]*timeout|pi-ai[^\n]*timeout|stream[^\n]*timeout/i.test(text);
 }
 
 export const retry = {
