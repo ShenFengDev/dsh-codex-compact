@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-compact",
-  "version": "1.3.2",
+  "version": "1.3.5",
   "private": true,
   "type": "module",
   "description": "在 DeepSeek Harness 中启用 Codex 风格的 /compact 压缩与 /new 新会话。",
@@ -16,6 +16,7 @@
   },
   "files": [
     "index.js",
+    "stream-guard.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

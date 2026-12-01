@@ -47,10 +47,11 @@ async function main() {
   assert.match(hostSource, /SUMMARY_BUDGET/);
   assert.match(hostSource, /budgetForWindow/);
   assert.match(hostSource, /omitted for compaction/);
-  assert.match(hostSource, /summaryRoutes/);
-  assert.match(hostSource, /isolated\.add\(effective\)/);
+  assert.match(hostSource, /COMPACTION_INPUT_TOO_LARGE/);
+  assert.match(hostSource, /streamRollingSummary/);
+  assert.match(hostSource, /isolated\.add\(request\)/);
   assert.match(hostSource, /arg\.slice\(0, at\)/);
-  console.log('PASS bundle manifest, patch, locales, client panel/store/decorate runtime and self-contained icon');
+  console.log('PASS bundle manifest, patch, locales, client command runtime and self-contained icon');
 
   const [{ Context }, sessionModule, projectionModule, meterModule, llmModule, basicModule, commandModule, compactModule, agentModule, scopeModule, nativeCommand] = await Promise.all([
     load('@deepseek-ai/cordis'),
@@ -67,19 +68,23 @@ async function main() {
   ]);
   let summaries = 0;
   let captured;
+  const capturedAll = [];
   class FixtureAdapter extends llmModule.LlmAdapter {
     async *stream(options) {
       options.signal?.throwIfAborted();
       if (options.messages.some(message => message.role === 'assistant')) throw new Error('session_turn_limit_exceeded');
       captured = options;
+      capturedAll.push(options);
       summaries += 1;
-      yield { type: 'text-delta', index: 0, text: 'Goal: implement fixture. Next: run verification.' };
+      yield { type: 'text-delta', index: 0, text: `Goal: batch ${capturedAll.length}. Next: continue.` };
       yield { type: 'finish', reason: { kind: 'stop' } };
     }
   }
   let beforeSummary;
+  let summaryOwner;
   class TestEngine extends basicModule.BasicCompactionEngine {
     async summarize(...args) {
+      summaryOwner = args[1];
       if (beforeSummary) await beforeSummary();
       return super.summarize(...args);
     }
@@ -90,8 +95,16 @@ async function main() {
   await ctx.plugin(meterModule.TokenMeter ?? meterModule.default);
   await ctx.plugin(llmModule.LlmRuntime ?? llmModule.default);
   await ctx.plugin(commandModule.CommandRuntime ?? commandModule.default);
-  ctx.llm.registerAdapter(['fixture'], new FixtureAdapter());
-  await ctx.plugin(TestEngine, backend.config);
+  ctx.llm.registerAdapter(['fixture', 'fixture-picked'], new FixtureAdapter());
+  await ctx.plugin(TestEngine, {
+    ...backend.config,
+    modelPolicies: [{
+      provider: 'fixture', model: 'offline',
+      summarizationProvider: 'fixture', summarizationModel: 'policy-model',
+    }],
+  });
+  const backendConfig = ctx.compaction.config;
+  const originalBackendConfig = JSON.parse(JSON.stringify(backendConfig));
   await ctx.plugin(agentModule.AgentRegistry);
   const presetKey = {};
   const preset = scopeModule.createScope(ctx, presetKey);
@@ -114,22 +127,53 @@ async function main() {
       session,
       options: { provider: 'fixture', model: 'offline' },
       runMaintenance(task) {
+        assert.equal(ctx.agents.get(this.id), this, 'maintenance keeps the registered agent as this');
         if (busy) throw new Error('fixture agent is busy');
         busy = true;
         return Promise.resolve().then(() => task(new AbortController().signal)).finally(() => { busy = false; });
       },
     };
+    const originalOptions = agent.options;
     const agentScope = scopeModule.createScope(presetContext, agent, { parent: presetKey });
     agent.ctx = agentScope.ctx;
     await ctx.agents.register(agent);
     assert.equal(ctx.commands.find(agent, 'compact').description, 'Compact older conversation history');
     assert.equal(presetBackend.config.maxTokens, 65536);
-    plugin = ctx.plugin(compactModule);
+    plugin = ctx.plugin(compactModule, {});
     await plugin;
     assert.equal(ctx.commands.list(agent).filter(item => item.name === 'compact').length, 1);
     assert.match(ctx.commands.find(agent, 'compact').description, /压缩较早/);
     assert.equal(presetBackend.config.maxTokens, 65536);
     console.log('PASS existing agent command shadows isolated preset without changing its backend');
+    class DuplicateFixtureAdapter extends llmModule.LlmAdapter {
+      async *stream(options) {
+        options.signal?.throwIfAborted();
+        for (const index of [0, 1]) {
+          yield { type: 'block-start', index, blockType: 'tool-call' };
+          yield { type: 'tool-call-delta', index, id: 'host-call', name: 'fixture', argumentsDelta: '{}' };
+          yield { type: 'block-end', index, block: { type: 'tool-call', id: 'host-call', name: 'fixture', arguments: '{}' } };
+        }
+        yield {
+          type: 'finish', reason: { kind: 'tool-calls' },
+          replayState: {
+            response: { kind: 'fixture', version: 2 },
+            blocks: [{ type: 'tool-call', thoughtSignature: 'first' }, { type: 'tool-call', thoughtSignature: 'duplicate' }],
+          },
+        };
+      }
+    }
+    ctx.llm.registerAdapter(['duplicate-fixture'], new DuplicateFixtureAdapter());
+    const guarded = new llmModule.BlockAssembler();
+    for await (const chunk of ctx.llm.stream({
+      provider: 'duplicate-fixture', model: 'offline', signal: controller.signal,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Fixture tool call.' }] }],
+    })) guarded.push(chunk);
+    assert.equal(guarded.blocks().length, 1);
+    assert.equal(guarded.blocks()[0].id, 'host-call');
+    assert.equal(guarded.replayState.blocks.length, 1);
+    assert.equal(guarded.replayState.blocks[0].thoughtSignature, 'first');
+    assert.equal(summaries, 0);
+    console.log('PASS installed Host LlmRuntime wires the stream guard and retains one tool call with aligned replay');
     const execute = async line => (await ctx.commands.execute(agent, line, [], controller.signal)).result;
     const empty = await execute('/compact');
     assert.equal(empty.kind, 'success');
@@ -153,8 +197,8 @@ async function main() {
     const placement = { surfaceOp: 'append' };
     const userMessage = text => llmModule.createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } });
     const system = session.append('system/message', { message: llmModule.createSystemMessage('Follow the fixture request.') }, placement);
-    const old = session.append('user/message', userMessage('Requested work and implementation notes. '.repeat(400)), placement);
-    session.append('user/message', userMessage('Verified decisions and pending work. '.repeat(400)), placement);
+    const old = session.append('user/message', userMessage('EARLIEST-SELECTED-MARKER\n' + 'Requested work and implementation notes. '.repeat(400) + '\nEARLIEST-MESSAGE-END'), placement);
+    session.append('user/message', userMessage('Verified decisions and pending work. '.repeat(400) + '\nLATEST-SELECTED-END'), placement);
     const tail = session.append('user/message', userMessage('Keep this most recent message unchanged.'), placement);
     const before = ctx.tokenMeter.measure(session).totalTokens;
     const isolated = compactModule.isolatedSummaryRequest({
@@ -176,27 +220,55 @@ async function main() {
     const smallBudget = compactModule.budgetForWindow(32768, 8192, 1000);
     assert.ok(smallBudget.transcriptChars < 40000);
     assert.ok(smallBudget.messageChars < smallBudget.transcriptChars);
+    const millionBudget = compactModule.budgetForWindow(1_000_000, 8192, 2048);
+    assert.equal(millionBudget.transcriptChars, 600_000);
+    assert.ok(millionBudget.transcriptChars > 242_554);
     assert.match(JSON.stringify(isolated.messages), /Earlier work/);
     assert.match(JSON.stringify(isolated.messages), /Tool output/);
     assert.match(JSON.stringify(isolated.messages), /call-a/);
     assert.match(JSON.stringify(isolated.messages), /call-b/);
     assert.match(JSON.stringify(isolated.messages), /\[image omitted for compaction/);
-    const truncated = compactModule.isolatedSummaryRequest({
+    const completeMessages = [
+      { role: 'user', content: [{ type: 'text', text: 'FIRST-MESSAGE ' + 'X'.repeat(2000) + ' FIRST-TAIL' }] },
+      { role: 'user', content: [{ type: 'text', text: 'SECOND-MESSAGE ' + 'Y'.repeat(2000) + ' SECOND-TAIL' }] },
+    ];
+    const completeTranscript = compactModule.buildTranscript(completeMessages, { transcriptChars: 6000, messageChars: 3000 });
+    for (const message of completeMessages) assert.ok(completeTranscript.includes(message.content[0].text));
+    assert.ok(completeTranscript.indexOf('FIRST-MESSAGE') < completeTranscript.indexOf('SECOND-MESSAGE'));
+    assert.doesNotMatch(completeTranscript, /truncated for compaction|earlier message\(s\) omitted/);
+    assert.throws(() => compactModule.buildTranscript(completeMessages, { transcriptChars: 3000, messageChars: 3000 }), {
+      code: 'COMPACTION_INPUT_TOO_LARGE', message: /transcript budget/,
+    });
+    assert.throws(() => compactModule.isolatedSummaryRequest({
       purpose: 'compaction', provider: 'fixture', model: 'offline', sessionId: session.id,
       signal: controller.signal, tools: [], toolHistory: {},
       messages: [llmModule.createSystemMessage('System'),
-        { role: 'user', content: [{ type: 'text', text: 'KEEP-TAIL ' + 'X'.repeat(200000) }] },
+        { role: 'user', content: [{ type: 'text', text: 'LONG-MESSAGE-HEAD ' + 'X'.repeat(200000) + ' LONG-MESSAGE-TAIL' }] },
         { role: 'user', content: [{ type: 'text', text: 'Summarize only' }] }],
-    }, { transcriptChars: 1000, messageChars: 500 });
-    assert.ok(JSON.stringify(truncated.messages).length < 5000);
-    assert.match(JSON.stringify(truncated.messages), /truncated for compaction/);
-    assert.match(JSON.stringify(truncated.messages), /KEEP-TAIL/);
+    }, { transcriptChars: 300000, messageChars: 30000 }), {
+      code: 'COMPACTION_INPUT_TOO_LARGE', message: /message budget/,
+    });
+    console.log('PASS full ordered transcript includes every text and tail; both budget limits fail without clipping');
     const result = await execute('/compact');
     assert.equal(result.kind, 'success');
     assert.match(result.text, /^已压缩 /);
     assert.equal(summaries, 1);
     assert.equal(captured.maxTokens, 8192);
-    assert.equal(events.find(event => event.seq === result.sourceEventSeq).data.maxTokens, 8192);
+    const summaryEvent = events.find(event => event.seq === result.sourceEventSeq);
+    assert.equal(summaryEvent.data.maxTokens, 8192);
+    assert.equal(captured.provider, 'fixture');
+    assert.equal(captured.model, 'policy-model');
+    assert.equal(summaryEvent.data.provider, captured.provider);
+    assert.equal(summaryEvent.data.model, captured.model);
+    const selectedTranscript = captured.messages.at(-1).content.map(block => block.text ?? '').join('');
+    for (const seq of summaryEvent.data.shadowedSeqs) {
+      for (const block of session.eventAt(seq).data.content) {
+        if (block.type === 'text') assert.ok(selectedTranscript.includes(block.text), `selected seq ${seq} is complete`);
+      }
+    }
+    assert.match(selectedTranscript, /EARLIEST-SELECTED-MARKER/);
+    assert.match(selectedTranscript, /EARLIEST-MESSAGE-END/);
+    assert.match(selectedTranscript, /LATEST-SELECTED-END/);
     assert.notEqual(captured.sessionId, session.id);
     assert.deepEqual(captured.messages.map(message => message.role), ['system', 'user']);
     assert.equal(session.surface.nodes[0], system.seq);
@@ -208,23 +280,165 @@ async function main() {
     assert.ok(after < before, `expected reduction: ${before} -> ${after}`);
     const restored = sessionModule.Session.create(session.id, events, session.header);
     assert.deepEqual(restored.surface.nodes, session.surface.nodes);
-    console.log(`PASS real native transaction, preserved system/tail and original log, replay: ${before} -> ${after} estimated tokens`);
+    console.log(`PASS real native transaction, complete selected text, preserved system/tail and original log, replay: ${before} -> ${after} estimated tokens`);
+
+    const verifyRollingCompaction = async (texts, expectedMarkers) => {
+      const fixtureSession = ctx.sessions.create(randomUUID());
+      const fixtureAgent = { ...agent, id: fixtureSession.id, session: fixtureSession };
+      fixtureAgent.ctx = scopeModule.createScope(presetContext, fixtureAgent, { parent: presetKey }).ctx;
+      const unregister = await ctx.agents.register(fixtureAgent);
+      try {
+        const originals = texts.map(text => fixtureSession.append('user/message', userMessage(text), placement));
+        const protectedTail = fixtureSession.append('user/message', userMessage('Protected latest fixture message.'), placement);
+        const startCalls = capturedAll.length;
+        const result = (await ctx.commands.execute(fixtureAgent, '/compact', [], controller.signal)).result;
+        assert.equal(result.kind, 'success');
+        assert.match(result.text, /^已压缩 /);
+        const batchRequests = capturedAll.slice(startCalls);
+        assert.ok(batchRequests.length > 1, `expected multi-batch rolling compaction, got ${batchRequests.length}`);
+        const batchPayloads = batchRequests.map(req => req.messages.at(-1).content.map(b => b.text ?? '').join(''));
+        for (const req of batchRequests) {
+          assert.notEqual(req.sessionId, fixtureSession.id);
+          assert.deepEqual(req.messages.map(m => m.role), ['user']);
+        }
+        assert.match(batchPayloads[1], /<compacted-summary>/);
+        const combinedPayloads = batchPayloads.join('\n');
+        for (const marker of expectedMarkers) {
+          assert.ok(combinedPayloads.includes(marker), `missing marker ${marker}`);
+        }
+        assert.equal(fixtureSession.surface.nodes.at(-1), protectedTail.seq);
+        for (const ev of originals) assert.ok(!fixtureSession.surface.nodes.includes(ev.seq));
+        assert.equal(fixtureSession.eventAt(result.sourceEventSeq).type, 'compaction/summary');
+        originals.forEach((event, index) => assert.equal(fixtureSession.eventAt(event.seq).data.content[0].text, texts[index]));
+      } finally {
+        await unregister();
+      }
+    };
+    await verifyRollingCompaction(
+      Array.from({ length: 5 }, (_, index) => `MESSAGE-${index}-HEAD ` + 'X'.repeat(30000) + ` MESSAGE-${index}-TAIL`),
+      ['MESSAGE-0-HEAD', 'MESSAGE-0-TAIL', 'MESSAGE-2-HEAD', 'MESSAGE-4-HEAD', 'MESSAGE-4-TAIL'],
+    );
+    console.log('PASS total transcript over single budget rolls cleanly across multiple isolated batches without dropping messages');
+    await verifyRollingCompaction(
+      ['LONG-MESSAGE-HEAD ' + 'X'.repeat(250000) + ' LONG-MESSAGE-TAIL'],
+      ['LONG-MESSAGE-HEAD', 'LONG-MESSAGE-TAIL'],
+    );
+    console.log('PASS oversized single message splits cleanly across rolling batches and preserves both head and tail');
+
+    const failSession = ctx.sessions.create(randomUUID());
+    const failAgent = { ...agent, id: failSession.id, session: failSession };
+    failAgent.ctx = scopeModule.createScope(presetContext, failAgent, { parent: presetKey }).ctx;
+    const unregisterFail = await ctx.agents.register(failAgent);
+    const prevStreamForFailure = FixtureAdapter.prototype.stream;
+    let rollingFailCalls = 0;
+    FixtureAdapter.prototype.stream = async function* (options) {
+      rollingFailCalls += 1;
+      if (rollingFailCalls === 2) {
+        yield { type: 'error', failure: { message: 'non-transient batch failure' } };
+        return;
+      }
+      yield* prevStreamForFailure.call(this, options);
+    };
+    try {
+      failSession.append('user/message', userMessage('FAIL-KEEP-0 ' + 'X'.repeat(70000)), placement);
+      failSession.append('user/message', userMessage('FAIL-KEEP-1 ' + 'Y'.repeat(70000)), placement);
+      failSession.append('user/message', userMessage('Protected tail on failure.'), placement);
+      const originalNodes = [...failSession.surface.nodes];
+      const originalMessages = failSession.deriveMessages();
+      const startSeq = failSession.seq;
+      const failure = (await ctx.commands.execute(failAgent, '/compact', [], controller.signal)).result;
+      assert.equal(failure.kind, 'error');
+      assert.match(failure.text, /non-transient batch failure/);
+      assert.match(failure.text, /原有历史保留/);
+      assert.deepEqual(failSession.surface.nodes, originalNodes);
+      assert.deepEqual(failSession.deriveMessages(), originalMessages);
+      const attemptEvents = failSession.snapshotEvents(startSeq);
+      assert.equal(attemptEvents.filter(event => event.type === 'compaction/start').length, 1);
+      assert.equal(attemptEvents.filter(event => event.type === 'compaction/end').length, 1);
+      assert.equal(attemptEvents.some(event => event.type === 'compaction/summary' || event.surfaceOp?.op === 'replace'), false);
+    } finally {
+      FixtureAdapter.prototype.stream = prevStreamForFailure;
+      await unregisterFail();
+    }
+    console.log('PASS rolling batch failure preserves original history and closes transaction cleanly');
 
     session.append('user/message', userMessage('A second span to summarize with an explicit model override. '.repeat(300)), placement);
     const beforeOverrideSummaries = summaries;
-    const overridden = await execute('/compact provider:fixture model:chosen-model');
+    const overridden = await execute('/compact provider:fixture-picked model:chosen-model');
     assert.equal(overridden.kind, 'success');
     assert.equal(summaries, beforeOverrideSummaries + 1);
-    assert.equal(captured.provider, 'fixture');
+    assert.equal(captured.provider, 'fixture-picked');
     assert.equal(captured.model, 'chosen-model');
+    const chosenEvent = session.eventAt(overridden.sourceEventSeq);
+    assert.equal(chosenEvent.data.provider, captured.provider);
+    assert.equal(chosenEvent.data.model, captured.model);
+    assert.equal(summaryOwner, agent);
+    assert.equal(agent.options, originalOptions);
+    assert.deepEqual(agent.options, { provider: 'fixture', model: 'offline' });
+    assert.equal(ctx.compaction.config, backendConfig);
+    assert.deepEqual(ctx.compaction.config, originalBackendConfig);
     assert.equal(JSON.stringify(captured.messages).match(/<conversation-transcript>/g)?.length, 1);
-    console.log('PASS explicit summary model override routes once without double-wrapping');
+    console.log('PASS native summary route and logged metadata match the chosen model despite conflicting model policy');
+
+    session.append('user/message', userMessage('A different explicit model for this attempt only. '.repeat(300)), placement);
+    const secondOverride = await execute('/compact provider:fixture model:second-model');
+    assert.equal(secondOverride.kind, 'success');
+    assert.equal(captured.provider, 'fixture');
+    assert.equal(captured.model, 'second-model');
+    assert.equal(session.eventAt(secondOverride.sourceEventSeq).data.model, captured.model);
+    session.append('user/message', userMessage('No explicit override should retain the original backend policy. '.repeat(300)), placement);
+    const defaultRoute = await execute('/compact');
+    assert.equal(defaultRoute.kind, 'success');
+    assert.equal(captured.provider, 'fixture');
+    assert.equal(captured.model, 'policy-model');
+    assert.equal(session.eventAt(defaultRoute.sourceEventSeq).data.model, captured.model);
+    assert.equal(agent.options, originalOptions);
+    assert.deepEqual(ctx.compaction.config, originalBackendConfig);
+    console.log('PASS different per-run routes never leak into later native policy selection or agent options');
 
     const aborted = new AbortController();
+    const beforeCancellationSummaries = summaries;
     aborted.abort(new Error('fixture cancellation'));
     await assert.rejects(ctx.commands.execute(agent, '/compact', [], aborted.signal), /fixture cancellation/);
-    assert.equal(summaries, 2);
+    assert.equal(summaries, beforeCancellationSummaries);
     console.log('PASS cancelled invocation does not summarize');
+
+    const cancelling = new AbortController();
+    const cancellationReason = new Error('fixture in-flight cancellation');
+    const cancelledSession = ctx.sessions.create(randomUUID());
+    let cancellationSettled;
+    const cancelledAgent = {
+      ...agent, id: cancelledSession.id, session: cancelledSession,
+      runMaintenance(task) {
+        const operation = agent.runMaintenance.call(this, task);
+        cancellationSettled = operation.catch(() => {});
+        return operation;
+      },
+    };
+    cancelledAgent.ctx = scopeModule.createScope(presetContext, cancelledAgent, { parent: presetKey }).ctx;
+    const unregisterCancelled = await ctx.agents.register(cancelledAgent);
+    try {
+      cancelledSession.append('user/message', userMessage('Keep all history if its summary is cancelled. '.repeat(300)), placement);
+      cancelledSession.append('user/message', userMessage('Protected cancellation tail.'), placement);
+      const originalNodes = [...cancelledSession.surface.nodes];
+      const originalMessages = cancelledSession.deriveMessages();
+      const beforeCancellation = summaries;
+      beforeSummary = async () => { cancelling.abort(cancellationReason); };
+      await assert.rejects(ctx.commands.execute(cancelledAgent, '/compact provider:fixture-picked model:cancelled-model', [], cancelling.signal), error => error === cancellationReason);
+      await cancellationSettled;
+      assert.equal(summaries, beforeCancellation);
+      assert.deepEqual(cancelledSession.surface.nodes, originalNodes);
+      assert.deepEqual(cancelledSession.deriveMessages(), originalMessages);
+      const cancelledEvents = cancelledSession.snapshotEvents();
+      assert.equal(cancelledEvents.filter(event => event.type === 'compaction/start').length, 1);
+      assert.equal(cancelledEvents.filter(event => event.type === 'compaction/end').length, 1);
+      assert.equal(cancelledEvents.some(event => event.type === 'compaction/summary' || event.surfaceOp?.op === 'replace'), false);
+      assert.equal(ctx.compaction.config, backendConfig);
+    } finally {
+      beforeSummary = undefined;
+      await unregisterCancelled();
+    }
+    console.log('PASS in-flight cancellation preserves its exact reason and history with a closed native transaction');
 
     const originalWait = compactModule.retry.wait;
     const originalDelays = compactModule.retry.delays;
@@ -286,7 +500,7 @@ async function main() {
     await plugin.dispose();
     assert.equal(ctx.commands.find(agent, 'compact').description, 'Compact older conversation history');
     assert.equal(presetBackend.config.maxTokens, 65536);
-    plugin = ctx.plugin(compactModule);
+    plugin = ctx.plugin(compactModule, { summaryProvider: 'fixture-picked', summaryModel: 'saved-model' });
     await plugin;
     assert.match(ctx.commands.find(agent, 'compact').description, /压缩较早/);
     console.log('PASS plugin unload restores preset command and reload reattaches existing agents');
@@ -317,6 +531,12 @@ async function main() {
     assert.equal(drained.kind, 'success');
     assert.match(drained.text, /^已压缩 /);
     assert.equal(captured.maxTokens, 8192);
+    assert.equal(captured.provider, 'fixture-picked');
+    assert.equal(captured.model, 'saved-model');
+    assert.equal(session.eventAt(drained.sourceEventSeq).data.provider, captured.provider);
+    assert.equal(session.eventAt(drained.sourceEventSeq).data.model, captured.model);
+    assert.equal(agent.options, originalOptions);
+    assert.deepEqual(ctx.compaction.config, originalBackendConfig);
     assert.deepEqual(captured.messages.map(message => message.role), ['system', 'user']);
     assert.equal(ctx.commands.find(agent, 'compact').description, 'Compact older conversation history');
     console.log('PASS unload drains an active summary before removing request isolation');
@@ -351,7 +571,7 @@ async function verifyClientRuntime(clientSource) {
     throw new Error('Unexpected client require: ' + id);
   });
   const declared = new Set(pluginDef.inject);
-  for (const req of ['commandUi', 'uiWorkspace', 'sessions', 'workspaces', 'remote', 'remote.commands', 'remote.session', 'slots', 'locale']) {
+  for (const req of ['commandUi', 'uiWorkspace', 'sessions', 'workspaces', 'remote', 'remote.commands', 'remote.session', 'locale']) {
     assert.ok(declared.has(req), `client inject missing ${req}`);
   }
 
@@ -361,12 +581,18 @@ async function verifyClientRuntime(clientSource) {
   const opened = [];
   const archived = [];
   const pinned = [];
+  const selectedModels = [];
   const notices = [];
   let pinnedSourceIds = [];
+  let sourceModelDirectoryState = null;
+  let sourceSessionProjection = null;
+  let sourceListProjection = null;
+  let selectModelShouldFail = false;
   const remoteListeners = new Map();
   const ctxListeners = new Map();
   let registeredNew = null;
   let decoratedCompact = null;
+let hostRoute = null;
   const registeredSlots = [];
   let forkShouldFailUnavailable = false;
   let pinShouldFail = false;
@@ -402,6 +628,13 @@ async function verifyClientRuntime(clientSource) {
                 groups: [{ id: 'p1', name: 'Provider One', models: [{ id: 'm1', name: 'Model One' }] }],
               },
             }),
+          selectModel: async req => {
+            if (selectModelShouldFail) {
+              return { ok: false, error: { code: 'session/model-unavailable', message: 'selected model unavailable' } };
+            }
+            selectedModels.push(req);
+            return { ok: true, value: { selected: { provider: req.provider, model: req.model, ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}) } } };
+          },
         };
       }
       return {};
@@ -409,6 +642,16 @@ async function verifyClientRuntime(clientSource) {
   });
 
   const ctx = {
+    get: name => {
+      if (name === 'modelDirectories') {
+        return {
+          directoryFor: id => (id === 's1' && sourceModelDirectoryState
+            ? { store: { getSnapshot: () => sourceModelDirectoryState } }
+            : undefined),
+        };
+      }
+      return undefined;
+    },
     effect: fn => {
       const cleanup = fn();
       if (typeof cleanup === 'function') effects.push(cleanup);
@@ -428,6 +671,22 @@ async function verifyClientRuntime(clientSource) {
       decorate: def => { decoratedCompact = def; return () => {}; },
     },
     sessions: {
+      list: {
+        getSnapshot: () => ({
+          byId: sourceListProjection
+            ? { s1: { projectionValues: { modelSelection: sourceListProjection } } }
+            : {},
+        }),
+      },
+      binding: id => (id === 's1' && sourceSessionProjection
+        ? {
+          session: {
+            projections: {
+              faceOf: key => (key === 'modelSelection' ? { getSnapshot: () => sourceSessionProjection } : undefined),
+            },
+          },
+        }
+        : undefined),
       fork: async opts => {
         if (forkShouldFailUnavailable) {
           const err = new Error('session "s1" has no completed turn to fork from');
@@ -455,6 +714,20 @@ async function verifyClientRuntime(clientSource) {
         archived.push({ id, opts });
       },
     },
+    connection: {
+      rpc: {
+        call: async (_channel, method, payload) => {
+          if (method === 'get') return { ok: true, value: { route: hostRoute } };
+          if (method === 'set') {
+            hostRoute = payload && payload.provider && payload.model
+              ? { provider: payload.provider, model: payload.model }
+              : null;
+            return { ok: true, value: { route: hostRoute } };
+          }
+          return { ok: false, error: { message: `unknown method ${method}` } };
+        },
+      },
+    },
     slots: {
       inject: (_name, fn) => fn(),
       register: (meta, component) => {
@@ -468,48 +741,75 @@ async function verifyClientRuntime(clientSource) {
   pluginDef.apply(ctx);
   await new Promise(resolve => setImmediate(resolve));
 
-  const mainSlot = registeredSlots.find(s => s.meta.name === 'main');
-  const sidebarSlot = registeredSlots.find(s => s.meta.name === 'sidebar.panellist');
-  assert.ok(mainSlot && sidebarSlot, 'expected both main and sidebar.panellist slots');
-  const panelProps = mainSlot.meta.inject();
-  let storeNotified = 0;
-  const unsubStore = panelProps.store.subscribe(() => { storeNotified += 1; });
-  assert.equal(panelProps.store.getSnapshot().status, 'ready');
-  assert.equal(panelProps.store.getSnapshot().models.groups[0].models[0].id, 'm1');
-  assert.equal(decoratedCompact.available(), false);
+  // The compaction-model picker now lives in the local suite's single sidebar
+  // entry; this plugin only registers commands and must not claim any slot.
+  assert.equal(registeredSlots.length, 0, 'client must not register sidebar or main slots');
 
-  panelProps.onSelect({ provider: 'p1', model: 'm1' });
-  assert.equal(storeNotified, 1);
-  assert.deepEqual({ ...panelProps.store.getSnapshot().selected }, { provider: 'p1', model: 'm1' });
+  // Verify the /compact decoration stays available and sends no model arguments
   assert.equal(decoratedCompact.available(), true);
-
-  // Verify panel component renders cleanly with fakeReact
-  const rendered = mainSlot.component({ ...panelProps });
-  assert.equal(rendered.type, 'div');
-
-  // Verify direct /compact decoration executes with selected model
   decoratedCompact.ui.run({ sessionId: 's1' });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(commandsExecuted.at(-1).line, '/compact provider:p1 model:m1');
+  assert.equal(commandsExecuted.at(-1).line, '/compact');
 
-  // Verify /new uses selected model, forks without title suffix, opens child,
-  // inherits the source pin state, and archives source.
+  // Verify /new forks without title suffix, inherits model + reasoningEffort
+  // + pin state, opens child, and archives source.
+  sourceSessionProjection = { next: { provider: 'p1', model: 'm1', reasoningEffort: 'high' }, lastUsed: null };
   pinnedSourceIds = ['s1'];
   registeredNew.ui.run({ sessionId: 's1' });
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(commandsExecuted.at(-1).line, '/compact provider:p1 model:m1');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commandsExecuted.at(-1).line, '/compact');
   assert.equal(JSON.stringify(forked), JSON.stringify([{ sessionId: 's1', increaseTitle: false }]));
+  assert.equal(JSON.stringify(selectedModels), JSON.stringify([
+    { sessionId: 'child-1', provider: 'p1', model: 'm1', reasoningEffort: 'high' },
+  ]));
   assert.equal(JSON.stringify(opened), JSON.stringify(['child-1']));
   assert.equal(JSON.stringify(pinned), JSON.stringify(['child-1']));
   assert.equal(JSON.stringify(archived), JSON.stringify([{ id: 's1', opts: { stopActivity: true } }]));
 
-  // Verify an unpinned source does not pin the child
+  // Verify pending directory switch takes precedence and fallback without reasoningEffort omits field
+  sourceSessionProjection = { next: { provider: 'p1', model: 'm1', reasoningEffort: 'low' }, lastUsed: null };
+  sourceModelDirectoryState = { pending: { provider: 'p2', model: 'm2' }, current: { provider: 'p1', model: 'm1', reasoningEffort: 'low' } };
   pinnedSourceIds = [];
   registeredNew.ui.run({ sessionId: 's1' });
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(JSON.stringify(selectedModels.at(-1)), JSON.stringify({ sessionId: 'child-1', provider: 'p2', model: 'm2' }));
+  sourceModelDirectoryState = null;
+
+  // Verify fallback to sessions.list projection when binding is absent
+  sourceSessionProjection = null;
+  sourceListProjection = { next: null, lastUsed: { provider: 'p3', model: 'm3', reasoningEffort: 'max' } };
+  registeredNew.ui.run({ sessionId: 's1' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(JSON.stringify(selectedModels.at(-1)), JSON.stringify({ sessionId: 'child-1', provider: 'p3', model: 'm3', reasoningEffort: 'max' }));
+
+  // Verify selectModel failure notifies child-1 and still completes archive
+  selectModelShouldFail = true;
+  const archivedBeforeModelFail = archived.length;
+  registeredNew.ui.run({ sessionId: 's1' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(notices.at(-1)?.id, 'child-1');
+  assert.equal(notices.at(-1)?.text, 'command.new.modelFailedselected model unavailable');
+  assert.equal(archived.length, archivedBeforeModelFail + 1);
+  selectModelShouldFail = false;
+  sourceListProjection = null;
+
+  // Verify an unpinned source without explicit selection does not pin or selectModel on child
+  const selectedCountBeforeUnpinned = selectedModels.length;
+  pinnedSourceIds = [];
+  registeredNew.ui.run({ sessionId: 's1' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(JSON.stringify(pinned), JSON.stringify(['child-1']));
+  assert.equal(selectedModels.length, selectedCountBeforeUnpinned);
 
   // Verify friendly message when fork has no completed turn
   forkShouldFailUnavailable = true;
@@ -544,22 +844,13 @@ async function verifyClientRuntime(clientSource) {
   assert.equal(notices.at(-1)?.text, 'archive failed');
   archiveShouldFail = false;
 
-  // Verify catalog failure enters error state and recovers via onReload
-  catalogShouldFail = true;
-  panelProps.onReload();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(panelProps.store.getSnapshot().status, 'error');
-  assert.equal(panelProps.store.getSnapshot().error, 'catalog unavailable');
-  catalogShouldFail = false;
-  panelProps.onReload();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(panelProps.store.getSnapshot().status, 'ready');
-
-  // Verify clearing selection restores default /compact behavior
-  panelProps.onSelect(null);
-  assert.equal(panelProps.store.getSnapshot().selected, null);
-  assert.equal(decoratedCompact.available(), false);
-  unsubStore();
+  // Verify the host RPC channel round-trips the compaction route
+  const got = await ctx.connection.rpc.call('/codex-compact', 'get', {}, undefined);
+  assert.deepEqual(got, { ok: true, value: { route: null } });
+  const saved = await ctx.connection.rpc.call('/codex-compact', 'set', { provider: 'p1', model: 'm1' }, undefined);
+  assert.deepEqual(saved, { ok: true, value: { route: { provider: 'p1', model: 'm1' } } });
+  const cleared = await ctx.connection.rpc.call('/codex-compact', 'set', null, undefined);
+  assert.deepEqual(cleared, { ok: true, value: { route: null } });
 
   // Verify remote/ctx listeners clean up on disposal
   for (const cleanup of effects) cleanup();
