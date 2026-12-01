@@ -4,7 +4,6 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const PANEL_ID = 'codex-compact-model';
-    const STORAGE_KEY = 'dsh-codex-compact:summary-model';
 
     const zh = {
       'command.compact.failed': '压缩命令执行失败',
@@ -42,27 +41,22 @@ window.__ModuleLoader__.load({
     };
 
     const errorText = (error) => (typeof error?.message === 'string' ? error.message : String(error));
-    const readSelection = () => {
-      try {
-        const raw = window.localStorage.getItem(STORAGE_KEY);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        if (typeof parsed?.provider === 'string' && parsed.provider && typeof parsed?.model === 'string' && parsed.model) {
-          return { provider: parsed.provider, model: parsed.model };
-        }
-        return null;
-      } catch {
-        return null;
-      }
-    };
-    const writeSelection = (value) => {
-      if (value === null) window.localStorage.removeItem(STORAGE_KEY);
-      else window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
-    };
-    const compactArgs = () => {
-      const selected = readSelection();
-      return selected ? [`provider:${selected.provider}`, `model:${selected.model}`] : [];
-    };
+    // The Host owns the selection (profile patch); the browser keeps no copy.
+    let selection = null;
+
+    async function readHostSelection(connection) {
+      const result = await connection.rpc.call('/codex-compact', 'get', {}, undefined);
+      if (!result.ok) throw new Error(result.error?.message ?? 'codex-compact get failed');
+      selection = result.value?.route ?? null;
+      return selection;
+    }
+
+    async function writeHostSelection(connection, value) {
+      const result = await connection.rpc.call('/codex-compact', 'set', value, undefined);
+      if (!result.ok) throw new Error(result.error?.message ?? 'codex-compact set failed');
+      selection = result.value?.route ?? null;
+      return selection;
+    }
 
     function ModelIcon({ size = 16 }) {
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
@@ -95,8 +89,8 @@ window.__ModuleLoader__.load({
         style: {
           height: '100%',
           overflow: 'auto',
-          color: 'var(--dsw-alias-label-primary, inherit)',
-          background: 'var(--dsw-alias-bg-base, transparent)',
+          color: 'var(--dsw-alias-label-primary)',
+          background: 'var(--dsw-alias-bg-base)',
         },
       },
         h('div', {
@@ -113,9 +107,10 @@ window.__ModuleLoader__.load({
           h('label', {
             style: {
               display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-              padding: '10px 12px', border: '1px solid var(--dsw-alias-border, #8884)',
+              padding: '10px 12px',
+              border: !selected ? '1px solid var(--dsw-alias-border-selected)' : '1px solid var(--dsw-alias-border-l2)',
               borderRadius: '8px', marginBottom: '16px', cursor: 'pointer',
-              background: !selected ? 'var(--dsw-alias-fill-selected, #4a90e226)' : 'transparent',
+              background: !selected ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
             },
           },
             h('span', null, t('panel.default')),
@@ -133,7 +128,8 @@ window.__ModuleLoader__.load({
                   onClick: onReload,
                   style: {
                     padding: '4px 12px', borderRadius: '6px', cursor: 'pointer',
-                    border: '1px solid var(--dsw-alias-border, #8884)', background: 'transparent', color: 'inherit',
+                    border: '1px solid var(--dsw-alias-border-l3)',
+                    background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
                   },
                 }, t('panel.retry')))
               : groups.length === 0
@@ -149,9 +145,10 @@ window.__ModuleLoader__.load({
                         key: `${item.provider}/${item.model}`,
                         style: {
                           display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                          padding: '8px 12px', border: '1px solid var(--dsw-alias-border, #8884)',
+                          padding: '8px 12px',
+                          border: active ? '1px solid var(--dsw-alias-border-selected)' : '1px solid var(--dsw-alias-border-l2)',
                           borderRadius: '8px', cursor: 'pointer',
-                          background: active ? 'var(--dsw-alias-fill-selected, #4a90e226)' : 'transparent',
+                          background: active ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
                         },
                       },
                         h('span', { title: `${group.name} / ${item.model}` }, `${item.name} (${item.model})`),
@@ -165,7 +162,7 @@ window.__ModuleLoader__.load({
 
     return {
       inject: [
-        'commandUi', 'uiWorkspace', 'sessions', 'workspaces',
+        'commandUi', 'uiWorkspace', 'sessions', 'workspaces', 'connection',
         'remote', 'remote.commands', 'remote.session',
         'slots', 'locale',
       ],
@@ -182,7 +179,7 @@ window.__ModuleLoader__.load({
           models: null,
           status: 'loading',
           error: null,
-          selected: readSelection(),
+          selected: selection,
         };
         const listeners = new Set();
         const setState = (patch) => {
@@ -206,6 +203,9 @@ window.__ModuleLoader__.load({
           }
           const token = ++loadToken;
           setState({ status: 'loading', error: null });
+          void readHostSelection(ctx.connection)
+            .then((route) => { if (token === loadToken) setState({ selected: route }); })
+            .catch((error) => { if (token === loadToken) setState({ error: errorText(error) }); });
           void remoteSession.modelCatalog().then(response => {
             if (token !== loadToken) return;
             if (response?.ok) {
@@ -246,15 +246,13 @@ window.__ModuleLoader__.load({
 
         ctx.effect(() => ctx.commandUi.decorate({
           name: 'compact',
-          available: () => compactArgs().length > 0,
+          available: () => true,
           ui: {
             kind: 'action',
             run: (session) => {
               void (async () => {
                 const sourceId = session.sessionId;
-                const args = compactArgs();
-                const line = '/compact' + (args.length ? ' ' + args.join(' ') : '');
-                const result = await ctx.remote.commands.execute(sourceId, line, []);
+                const result = await ctx.remote.commands.execute(sourceId, '/compact', []);
                 if (!result.ok) {
                   notify(sourceId, result.error?.message || t('command.compact.failed'));
                   return;
@@ -280,8 +278,7 @@ window.__ModuleLoader__.load({
               let activeSessionId = session.sessionId;
               void (async () => {
                 const sourceId = session.sessionId;
-                const args = compactArgs();
-                const compact = await ctx.remote.commands.execute(sourceId, '/compact' + (args.length ? ' ' + args.join(' ') : ''), []);
+                const compact = await ctx.remote.commands.execute(sourceId, '/compact', []);
                 if (!compact.ok) {
                   notify(activeSessionId, compact.error?.message || t('command.new.failed'));
                   return;
@@ -324,8 +321,14 @@ window.__ModuleLoader__.load({
             t,
             onReload: loadCatalog,
             onSelect: (value) => {
-              writeSelection(value);
-              setState({ selected: value });
+              void (async () => {
+                try {
+                  const saved = await writeHostSelection(ctx.connection, value);
+                  setState({ selected: saved, error: null });
+                } catch (error) {
+                  setState({ error: errorText(error) });
+                }
+              })();
             },
           }),
         }, CompactionModelPanel)), 'codex-compact: model panel');

@@ -47,7 +47,7 @@ async function main() {
   assert.match(hostSource, /SUMMARY_BUDGET/);
   assert.match(hostSource, /budgetForWindow/);
   assert.match(hostSource, /omitted for compaction/);
-  assert.match(hostSource, /summaryRoutes/);
+  assert.match(hostSource, /pendingOverrides/);
   assert.match(hostSource, /isolated\.add\(effective\)/);
   assert.match(hostSource, /arg\.slice\(0, at\)/);
   console.log('PASS bundle manifest, patch, locales, client panel/store/decorate runtime and self-contained icon');
@@ -124,7 +124,7 @@ async function main() {
     await ctx.agents.register(agent);
     assert.equal(ctx.commands.find(agent, 'compact').description, 'Compact older conversation history');
     assert.equal(presetBackend.config.maxTokens, 65536);
-    plugin = ctx.plugin(compactModule);
+    plugin = ctx.plugin(compactModule, {});
     await plugin;
     assert.equal(ctx.commands.list(agent).filter(item => item.name === 'compact').length, 1);
     assert.match(ctx.commands.find(agent, 'compact').description, /压缩较早/);
@@ -286,7 +286,7 @@ async function main() {
     await plugin.dispose();
     assert.equal(ctx.commands.find(agent, 'compact').description, 'Compact older conversation history');
     assert.equal(presetBackend.config.maxTokens, 65536);
-    plugin = ctx.plugin(compactModule);
+    plugin = ctx.plugin(compactModule, {});
     await plugin;
     assert.match(ctx.commands.find(agent, 'compact').description, /压缩较早/);
     console.log('PASS plugin unload restores preset command and reload reattaches existing agents');
@@ -367,6 +367,7 @@ async function verifyClientRuntime(clientSource) {
   const ctxListeners = new Map();
   let registeredNew = null;
   let decoratedCompact = null;
+let hostRoute = null;
   const registeredSlots = [];
   let forkShouldFailUnavailable = false;
   let pinShouldFail = false;
@@ -455,6 +456,20 @@ async function verifyClientRuntime(clientSource) {
         archived.push({ id, opts });
       },
     },
+    connection: {
+      rpc: {
+        call: async (_channel, method, payload) => {
+          if (method === 'get') return { ok: true, value: { route: hostRoute } };
+          if (method === 'set') {
+            hostRoute = payload && payload.provider && payload.model
+              ? { provider: payload.provider, model: payload.model }
+              : null;
+            return { ok: true, value: { route: hostRoute } };
+          }
+          return { ok: false, error: { message: `unknown method ${method}` } };
+        },
+      },
+    },
     slots: {
       inject: (_name, fn) => fn(),
       register: (meta, component) => {
@@ -476,10 +491,11 @@ async function verifyClientRuntime(clientSource) {
   const unsubStore = panelProps.store.subscribe(() => { storeNotified += 1; });
   assert.equal(panelProps.store.getSnapshot().status, 'ready');
   assert.equal(panelProps.store.getSnapshot().models.groups[0].models[0].id, 'm1');
-  assert.equal(decoratedCompact.available(), false);
+  assert.equal(decoratedCompact.available(), true);
 
   panelProps.onSelect({ provider: 'p1', model: 'm1' });
-  assert.equal(storeNotified, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(storeNotified >= 1);
   assert.deepEqual({ ...panelProps.store.getSnapshot().selected }, { provider: 'p1', model: 'm1' });
   assert.equal(decoratedCompact.available(), true);
 
@@ -490,7 +506,7 @@ async function verifyClientRuntime(clientSource) {
   // Verify direct /compact decoration executes with selected model
   decoratedCompact.ui.run({ sessionId: 's1' });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(commandsExecuted.at(-1).line, '/compact provider:p1 model:m1');
+  assert.equal(commandsExecuted.at(-1).line, '/compact');
 
   // Verify /new uses selected model, forks without title suffix, opens child,
   // inherits the source pin state, and archives source.
@@ -498,7 +514,7 @@ async function verifyClientRuntime(clientSource) {
   registeredNew.ui.run({ sessionId: 's1' });
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(commandsExecuted.at(-1).line, '/compact provider:p1 model:m1');
+  assert.equal(commandsExecuted.at(-1).line, '/compact');
   assert.equal(JSON.stringify(forked), JSON.stringify([{ sessionId: 's1', increaseTitle: false }]));
   assert.equal(JSON.stringify(opened), JSON.stringify(['child-1']));
   assert.equal(JSON.stringify(pinned), JSON.stringify(['child-1']));
@@ -555,10 +571,11 @@ async function verifyClientRuntime(clientSource) {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(panelProps.store.getSnapshot().status, 'ready');
 
-  // Verify clearing selection restores default /compact behavior
+  // Verify clearing selection restores default behavior but /compact stays available
   panelProps.onSelect(null);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(panelProps.store.getSnapshot().selected, null);
-  assert.equal(decoratedCompact.available(), false);
+  assert.equal(decoratedCompact.available(), true);
   unsubStore();
 
   // Verify remote/ctx listeners clean up on disposal

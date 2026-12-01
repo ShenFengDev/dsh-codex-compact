@@ -1,9 +1,49 @@
 import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 
 export const SUMMARY_BUDGET = {
   transcriptChars: 120_000,
   messageChars: 30_000,
 };
+
+/** Settings file owned by this plugin; it lives beside the DSH home, not in a browser. */
+const SETTINGS_FILE = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-codex-compact.json');
+
+
+/** Read the persisted summary route, falling back to the Config value. */
+async function readSettings(fallback) {
+  try {
+    const raw = await readFile(SETTINGS_FILE(), 'utf8');
+    return normalizeRoute(JSON.parse(raw)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Write the summary route durably; `null` clears the selection. */
+async function writeSettings(route) {
+  const path = SETTINGS_FILE();
+  await mkdir(dirname(path), { recursive: true });
+  const temp = `${path}.${process.pid}.tmp`;
+  await writeFile(temp, JSON.stringify(route === null ? {} : {
+    provider: route.provider,
+    model: route.model,
+  }, null, 2), 'utf8');
+  await rename(temp, path);
+}
+
+/** Read a `{ provider, model }` pair from an untrusted value or a Config object. */
+export function normalizeRoute(value) {
+  const provider = typeof value?.provider === 'string'
+    ? value.provider.trim()
+    : typeof value?.summaryProvider === 'string' ? value.summaryProvider.trim() : '';
+  const model = typeof value?.model === 'string'
+    ? value.model.trim()
+    : typeof value?.summaryModel === 'string' ? value.summaryModel.trim() : '';
+  return provider && model ? { provider, model } : null;
+}
 
 function overheadChars(system, instruction) {
   const countBlocks = blocks => (Array.isArray(blocks)
@@ -114,10 +154,13 @@ export const retry = {
 
 export const inject = ['commands', 'compaction', 'llm', 'agents'];
 
-export async function apply(ctx) {
+export async function apply(ctx, config = {}) {
   const isolated = new WeakSet();
   const active = new Set();
-  const summaryRoutes = new Map();
+  // Compression model persisted in the profile patch, not browser localStorage.
+  let savedRoute = normalizeRoute(config);
+  const pendingOverrides = new Map();
+  const routeFor = sessionId => pendingOverrides.get(sessionId) ?? savedRoute;
   const resolveBudget = async (options, route) => {
     const provider = route?.provider ?? options.provider;
     const model = route?.model ?? options.model;
@@ -142,7 +185,7 @@ export async function apply(ctx) {
       yield* next();
       return;
     }
-    const route = summaryRoutes.get(options.sessionId);
+    const route = pendingOverrides.get(options.sessionId) ?? savedRoute;
     const budget = await resolveBudget(options, route);
     const request = isolatedSummaryRequest(options, budget);
     const effective = route
@@ -185,8 +228,9 @@ export async function apply(ctx) {
   };
   const handler = invocation => {
     const operation = (async () => {
+      // The saved configuration is authoritative; an explicit argument overrides only this run.
       const args = invocation.rawInput.trim().split(/\s+/).filter(Boolean);
-      let route;
+      let override;
       if (args.length > 0) {
         const parsed = Object.fromEntries(args.map(arg => {
           const at = arg.indexOf(':');
@@ -195,14 +239,14 @@ export async function apply(ctx) {
         if (args.length !== 2 || !parsed.provider || !parsed.model) {
           return { kind: 'error', text: '用法：/compact [provider:供应商 model:模型名]' };
         }
-        route = { provider: parsed.provider, model: parsed.model };
+        override = { provider: parsed.provider, model: parsed.model };
       }
       const sessionId = invocation.agent.session.id;
-      if (route) summaryRoutes.set(sessionId, route);
+      if (override) pendingOverrides.set(sessionId, override);
       try {
         return await runCompaction(invocation);
       } finally {
-        if (route) summaryRoutes.delete(sessionId);
+        if (override) pendingOverrides.delete(sessionId);
       }
     })();
     active.add(operation);
@@ -256,6 +300,41 @@ export async function apply(ctx) {
       const fiber = mounts.get(agent);
       mounts.delete(agent);
       if (fiber) await disposeMount(fiber);
+    });
+  });
+  // Persist the compression model on the Host so it survives browsers and devices.
+  ctx.inject(['connection', 'webServer'], scope => {
+    scope.connection.rpc.handle('/codex-compact', async (method, payload, signal, peer) => {
+      if (peer?.principal?.kind !== 'owner') {
+        return { ok: false, error: { code: 'codex-compact/forbidden', message: 'owner access required', details: {} } };
+      }
+      try {
+        signal?.throwIfAborted();
+        if (method === 'get') {
+          savedRoute = await readSettings(savedRoute);
+          return { ok: true, value: { route: savedRoute } };
+        }
+        if (method === 'set') {
+          const cleared = payload === null || payload?.provider === null || payload?.provider === '';
+          const next = cleared ? null : normalizeRoute(payload);
+          if (!cleared && next === null) {
+            return { ok: false, error: { code: 'codex-compact/invalid', message: 'provider and model are required', details: {} } };
+          }
+          await writeSettings(next);
+          savedRoute = next;
+          return { ok: true, value: { route: savedRoute } };
+        }
+        return { ok: false, error: { code: 'codex-compact/unknown-method', message: `unknown method ${method}`, details: {} } };
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            code: 'codex-compact/failed',
+            message: error instanceof Error ? error.message : String(error),
+            details: {},
+          },
+        };
+      }
     });
   });
   for (const agent of ctx.agents.list()) await attach(agent);

@@ -13,3 +13,4 @@
 
     - id: codex-compact-command
       name: 'dsh-codex-compact'
+      config: {}
