@@ -751,22 +751,54 @@ let hostRoute = null;
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(commandsExecuted.at(-1).line, '/compact');
 
+  // Verify turn-limit error auto-compacts once and forks a new session;
+  // unrelated errors and duplicate turn-limit events do nothing.
+  const beforeAuto = {
+    commands: commandsExecuted.length,
+    forked: forked.length,
+    opened: opened.length,
+    archived: archived.length,
+  };
+  const errorListeners = remoteListeners.get('api-session/error') ?? new Set();
+  assert.equal(errorListeners.size, 1);
+  const emitApiError = (sessionId, message) => {
+    for (const listener of errorListeners) listener(sessionId, message);
+  };
+  emitApiError('s1', 'some unrelated failure');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commandsExecuted.length, beforeAuto.commands);
+  emitApiError('s1', 'xingchi API error (400): {"code":"session_turn_limit_exceeded","message":"当前会话模型已回复 105 轮，达到上限。"}');
+  emitApiError('s1', 'session_turn_limit_exceeded again while recovery is running');
+  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commandsExecuted.length, beforeAuto.commands + 1);
+  assert.equal(commandsExecuted.at(-1).line, '/compact');
+  assert.equal(forked.length, beforeAuto.forked + 1);
+  assert.equal(opened.length, beforeAuto.opened + 1);
+  assert.equal(archived.length, beforeAuto.archived + 1);
+  assert.equal(forked.at(-1).sessionId, 's1');
+
   // Verify /new forks without title suffix, inherits model + reasoningEffort
-  // + pin state, opens child, and archives source.
+  // + pin state, opens child, and archives source — and never compacts.
   sourceSessionProjection = { next: { provider: 'p1', model: 'm1', reasoningEffort: 'high' }, lastUsed: null };
   pinnedSourceIds = ['s1'];
+  const compactCallsBeforeNew = commandsExecuted.length;
+  const forkedBeforeNew = forked.length;
+  const openedBeforeNew = opened.length;
+  const pinnedBeforeNew = pinned.length;
+  const archivedBeforeNew = archived.length;
+  const selectedBeforeNew = selectedModels.length;
   registeredNew.ui.run({ sessionId: 's1' });
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(commandsExecuted.at(-1).line, '/compact');
-  assert.equal(JSON.stringify(forked), JSON.stringify([{ sessionId: 's1', increaseTitle: false }]));
-  assert.equal(JSON.stringify(selectedModels), JSON.stringify([
+  assert.equal(commandsExecuted.length, compactCallsBeforeNew, '/new must not invoke /compact');
+  assert.equal(JSON.stringify(forked.slice(forkedBeforeNew)), JSON.stringify([{ sessionId: 's1', increaseTitle: false }]));
+  assert.equal(JSON.stringify(selectedModels.slice(selectedBeforeNew)), JSON.stringify([
     { sessionId: 'child-1', provider: 'p1', model: 'm1', reasoningEffort: 'high' },
   ]));
-  assert.equal(JSON.stringify(opened), JSON.stringify(['child-1']));
-  assert.equal(JSON.stringify(pinned), JSON.stringify(['child-1']));
-  assert.equal(JSON.stringify(archived), JSON.stringify([{ id: 's1', opts: { stopActivity: true } }]));
+  assert.equal(JSON.stringify(opened.slice(openedBeforeNew)), JSON.stringify(['child-1']));
+  assert.equal(JSON.stringify(pinned.slice(pinnedBeforeNew)), JSON.stringify(['child-1']));
+  assert.equal(JSON.stringify(archived.slice(archivedBeforeNew)), JSON.stringify([{ id: 's1', opts: { stopActivity: true } }]));
 
   // Verify pending directory switch takes precedence and fallback without reasoningEffort omits field
   sourceSessionProjection = { next: { provider: 'p1', model: 'm1', reasoningEffort: 'low' }, lastUsed: null };

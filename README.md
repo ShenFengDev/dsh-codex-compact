@@ -38,14 +38,17 @@ DeepSeek Harness Desktop 的 Codex 风格上下文压缩插件，提供 `/compac
 
 插件会按顺序执行：
 
-1. 对当前会话执行 `/compact`；
-2. 基于压缩后的历史 fork 出新会话；
-3. 新会话使用全新的 session ID，用来重置服务端按 session 统计的模型轮次；
-4. 新会话标题不追加 `(1)`、`(2)` 之类后缀；
-5. 如果原会话已有选中的模型和思考强度，会在新会话中继承对应配置；
-6. 界面立即切换到新会话；
-7. 如果原会话处于置顶状态，新会话会继承置顶；
-8. 原会话自动归档，从常规会话列表移除。
+1. 基于当前历史 fork 出新会话（**不会自动压缩**）；
+2. 新会话使用全新的 session ID，用来重置服务端按 session 统计的模型轮次；
+3. 新会话标题不追加 `(1)`、`(2)` 之类后缀；
+4. 如果原会话已有选中的模型和思考强度，会在新会话中继承对应配置；
+5. 界面立即切换到新会话；
+6. 如果原会话处于置顶状态，新会话会继承置顶；
+7. 原会话自动归档，从常规会话列表移除。
+
+如果需要压缩后再续接，先手动执行 `/compact`，再执行 `/new`。
+
+当会话收到 xingchi 的 `session_turn_limit_exceeded`（105 轮上限）错误时，插件会自动执行一次 `/compact`，随即自动 `/new` 新开会话并切换界面。若自动压缩失败，仍会直接新建会话，避免卡在报错页；该自动流程每个会话同时只会触发一次。
 
 当前 DSH 没有永久删除 Session 的公开 API，因此 `/new` 通过“归档原会话”实现删除旧对话入口的效果。旧会话仍可在归档视图中找到并恢复。
 
@@ -68,7 +71,7 @@ git clone https://github.com/ShenFengDev/dsh-codex-compact.git
 插件由两部分组成：
 
 - `index.js`：Host 端。注册 agent 作用域的 `/compact`，替换原生 `/compact`，并拦截压缩摘要请求，把旧历史编码成独立 transcript 后用新的 session ID 请求摘要。
-- `client.js`：Web 客户端。注册 `/new` 命令，调用 `/compact`，以 `increaseTitle: false` fork 新会话，切换界面，再归档原会话。
+- `client.js`：Web 客户端。注册 `/new` 命令，以 `increaseTitle: false` fork 新会话，继承模型与思考强度，切换界面，再归档原会话。
 
 `cordis.patch.yml` 会：
 
