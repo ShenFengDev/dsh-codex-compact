@@ -24,10 +24,17 @@ module.exports = async function verifyGuardRuntime() {
   const sent = [];
   let rpc;
   let rejectNext = false;
+  let rejectTurnLimit = false;
   class Adapter extends llm.LlmAdapter {
     async *stream(options) {
       sent.push(options);
-      if (rejectNext) {
+      if (rejectTurnLimit) {
+        rejectTurnLimit = false;
+        yield { type: 'finish', reason: { kind: 'error', failure: {
+          code: 'session_turn_limit_exceeded', status: 400,
+          message: 'This conversation has reached 100 model turns.',
+        } } };
+      } else if (rejectNext) {
         rejectNext = false;
         yield { type: 'finish', reason: { kind: 'error', failure: {
           code: 'INVALID_REQUEST', status: 400,
@@ -102,7 +109,9 @@ module.exports = async function verifyGuardRuntime() {
     });
     for await (const _ of ctx.llm.stream(options)) {}
     assert.equal(sent.length, 1);
-    assert.equal(sent[0].sessionId, session.id);
+    assert.notEqual(sent[0].sessionId, session.id, 'the upstream session id must be rotated');
+    assert.match(sent[0].sessionId, /^rot-[0-9a-f]{24}$/);
+    const firstRotatedId = sent[0].sessionId;
     assert.ok(guard.countGuardTurns(sent[0].messages).user <= 15);
     assert.ok(guard.countGuardTurns(sent[0].messages).model <= 15);
     assert.deepEqual(session.snapshotEvents(), original);
@@ -110,7 +119,12 @@ module.exports = async function verifyGuardRuntime() {
     assert.equal(ctx.sessions.list().length, 1);
     const status = await call('get-guard', { sessionId: session.id });
     assert.equal(status.ok, true);
+    assert.equal(status.value.lastRequest.upstreamSessionId, firstRotatedId);
     assert.ok(status.value.lastRequest.packedMessages > 0);
+    await call('set-guard', { maxTurns: 15, maxModelTurns: 15 });
+    for await (const _ of ctx.llm.stream(options)) {}
+    assert.equal(sent.length, 2, 'the same local session reuses its rotated upstream id');
+    assert.equal(sent[1].sessionId, firstRotatedId);
     assert.equal((await ctx.commands.execute(agent, '/turn-guard', [], signal)).result.kind, 'success');
     assert.equal((await ctx.commands.execute(agent, '/turn-guard maxModelTurns:1', [], signal)).result.kind, 'error');
     for await (const _ of ctx.llm.stream({ ...options, provider: 'other-fixture' })) {}
@@ -118,6 +132,7 @@ module.exports = async function verifyGuardRuntime() {
     await call('set-guard', { historyPacking: false });
     for await (const _ of ctx.llm.stream(options)) {}
     assert.equal(sent.at(-1).messages, options.messages);
+    assert.equal(sent.at(-1).sessionId, session.id, 'disabled guard sends the real local session id');
     await call('set-guard', { historyPacking: true, maxTurns: 0, maxModelTurns: 0, contextCompression: false });
     rejectNext = true;
     const failedChunks = [];
@@ -127,6 +142,24 @@ module.exports = async function verifyGuardRuntime() {
     assert.equal(learned, 12);
     for await (const _ of ctx.llm.stream(options)) {}
     assert.ok(guard.countGuardTurns(sent.at(-1).messages).model <= learned);
+    assert.notEqual(sent.at(-1).sessionId, session.id);
+    rejectTurnLimit = true;
+    const failedId = sent.at(-1).sessionId;
+    for await (const chunk of ctx.llm.stream(options)) {}
+    assert.equal(sent.at(-1).sessionId, failedId);
+    assert.equal((await call('get-guard', { sessionId: session.id })).value.lastRequest.rotationFailures, 2,
+      'the earlier wrapped limit error also invalidated a rotated id');
+    for await (const _ of ctx.llm.stream(options)) {}
+    assert.notEqual(sent.at(-1).sessionId, failedId, 'a turn-limit failure invalidates the rotated id');
+    assert.match(sent.at(-1).sessionId, /^rot-[0-9a-f]{24}$/);
+    rejectTurnLimit = true;
+    const lastRotatedId = sent.at(-1).sessionId;
+    for await (const _ of ctx.llm.stream(options)) {}
+    assert.equal(sent.at(-1).sessionId, lastRotatedId);
+    for await (const _ of ctx.llm.stream(options)) {}
+    assert.equal(sent.at(-1).sessionId, session.id, 'after repeated turn-limit failures rotation is disabled and the real id is used');
+    for await (const _ of ctx.llm.stream(options)) {}
+    assert.equal(sent.at(-1).sessionId, session.id, 'rotation stays disabled for this identity');
     const cache = await fs.readFile(path.join(directory, 'dsh-codex-turn-guard.json'), 'utf8');
     assert.doesNotMatch(cache, /CURRENT-REQUEST|ASSISTANT-|USER-/);
     assert.ok((await ctx.commands.execute(agent, '/turn-guard historyPacking:false', [], signal)).result.kind === 'success');

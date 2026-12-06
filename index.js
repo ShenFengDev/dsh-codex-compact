@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -221,6 +221,10 @@ export async function apply(ctx, config = {}) {
   const failedInputs = new WeakMap();
   const guarded = new WeakSet();
   const guardStats = new Map();
+  const rotatedSessions = new Map();
+  const rotationFailures = new Map();
+  const ROTATION_FAILURE_LIMIT = 3;
+  const TURN_LIMIT_PATTERN = /session_turn_limit_exceeded|达到上限|reached \d+ model turns/i;
   const toolOnlyStreaks = new Map();
   const streakKey = options => options.sessionId ?? `${options.provider}/${options.model}`;
   const guardState = await createGuardState(
@@ -331,9 +335,25 @@ export async function apply(ctx, config = {}) {
       ...settings,
       ...guardState.limits(options.provider, options.model),
     });
+    const identityKey = `${options.provider}\n${options.model}\n${options.sessionId ?? ''}`;
+    let rotatedId = rotatedSessions.get(identityKey);
+    if (rotatedId === undefined) {
+      const failures = rotationFailures.get(identityKey) ?? 0;
+      if (failures < ROTATION_FAILURE_LIMIT) {
+        rotatedId = `rot-${createHash('sha256').update(identityKey).update(randomUUID()).digest('hex').slice(0, 24)}`;
+        rotatedSessions.set(identityKey, rotatedId);
+        if (rotatedSessions.size > 200) rotatedSessions.delete(rotatedSessions.keys().next().value);
+      }
+    }
+    const withRotation = options.sessionId === undefined || rotatedId === undefined
+      ? prepared.options
+      : { ...prepared.options, sessionId: rotatedId };
     const statusKey = options.sessionId ?? `${options.provider}/${options.model}`;
     guardStats.delete(statusKey);
-    guardStats.set(statusKey, { provider: options.provider, model: options.model, ...prepared.stats });
+    guardStats.set(statusKey, {
+      provider: options.provider, model: options.model, ...prepared.stats,
+      ...(options.sessionId === undefined ? {} : { upstreamSessionId: rotatedId }),
+    });
     if (guardStats.size > 100) guardStats.delete(guardStats.keys().next().value);
     const streak = toolOnlyStreaks.get(streakKey(options)) ?? 0;
     const toolOnly = options.messages.length > 0
@@ -361,11 +381,19 @@ export async function apply(ctx, config = {}) {
     const settled = Promise.withResolvers();
     active.add(settled.promise);
     try {
-      if (prepared.changed) guarded.add(prepared.options);
-      const stream = prepared.changed ? ctx.llm.stream(prepared.options) : next();
+      const rotated = withRotation !== prepared.options;
+      if (prepared.changed || rotated) guarded.add(withRotation);
+      const stream = prepared.changed || rotated ? ctx.llm.stream(withRotation) : next(withRotation);
       for await (const chunk of stream) {
         if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
           await guardState.observe(options.provider, options.model, chunk.reason.failure, prepared.stats.afterTurns);
+          if (rotatedId !== undefined && (TURN_LIMIT_PATTERN.test(chunk.reason.failure?.code ?? '')
+            || (chunk.reason.failure?.message && TURN_LIMIT_PATTERN.test(chunk.reason.failure.message)))) {
+            rotatedSessions.delete(identityKey);
+            const failures = (rotationFailures.get(identityKey) ?? 0) + 1;
+            rotationFailures.set(identityKey, failures);
+            guardStats.set(statusKey, { ...guardStats.get(statusKey), rotatedAfterLimit: rotatedId, rotationFailures: failures });
+          }
         }
         yield chunk;
       }
