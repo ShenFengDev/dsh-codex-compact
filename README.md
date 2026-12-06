@@ -1,10 +1,49 @@
 # dsh-codex-compact
 
-DeepSeek Harness Desktop 的 Codex 风格上下文压缩插件，提供 `/compact` 与静默切换的 `/new`。
+DeepSeek Harness Desktop 的星驰请求前保护与上下文压缩插件，提供主动历史打包、本地长度摘录、`/compact` 和 `/new`。
 
 适配版本：`@deepseek-ai/dsh` `0.2.3-alpha.2`。插件包含 Host 端压缩逻辑和 Web 客户端命令，主要用于 DSH Desktop。
 
 ## 功能
+
+### 请求前主动保护与 `/turn-guard`
+
+从 `1.4.0` 起，普通星驰模型请求会先经过 Host 的 `llm/stream` 保护。在同一 session ID 中把较早的用户消息、助手回复和已完成的工具往来打包为历史数据；小请求保持原样，原始 Session 事件及附件引用保持完整。这里借鉴的是 [Magpie 星驰保护插件](https://github.com/Pickkjouska/magpie-plugin-xingchi-turn-guard) 的公开行为，采用 DSH 消息结构独立实现。
+
+轮次打包保留完整历史文本；当请求仍超过长度预算时，可进一步生成明确标识为有损的本地摘录。该摘录不调用额外模型，也不是语义摘要。当前真实用户输入、system/developer 指令、媒体与未结束的工具依赖保持原生。依赖结构冲突时跳过变换；受保护内容本身超预算时保留内容并在状态中报告，保护器不会宣称已满足预算。
+
+| 选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `historyPacking` | `true` | 总开关；关闭后停用主动打包与长度摘录。 |
+| `maxTurns` | `15` | 原生用户消息预算；`0` 停用此项主动预算，其他值至少 `2`。 |
+| `maxModelTurns` | `15` | 原生模型输出条目预算，计入助手文本、推理和工具调用；`0` 停用此项主动预算。 |
+| `contextCompression` | `true` | 超长度预算时允许有损本地摘录；关闭后只做无损打包。 |
+| `maxInputBytes` | `196608` | DSH 请求 JSON 的估算 UTF-8 字节预算，最小 `4096`。 |
+| `summaryMaxChars` | `16000` | 本地摘录字符预算，最小 `512`。 |
+| `recentModelTurns` | `6` | 优先原生保留的近期模型输出条目数，必要时减少已完成的往来。 |
+| `providers` | `["xingchi"]` | 默认匹配 ID 中含 `xingchi` 的 provider；其他列表项按完整 provider ID 匹配。 |
+
+查看本会话最近一次请求的处理结果、有效学习预算和配置：
+
+```text
+/turn-guard
+```
+
+修改参数与恢复默认配置：
+
+```text
+/turn-guard maxTurns:15 maxModelTurns:15 recentModelTurns:6
+/turn-guard contextCompression:false
+/turn-guard providers:xingchi,my-provider
+/turn-guard historyPacking:false
+/turn-guard reset
+```
+
+配置保存到 `$DSH_HOME/dsh-codex-turn-guard.json`。明确的 `session_turn_limit_exceeded` 错误会产生更保守的学习预算，按 provider 与模型的哈希分组、有效一小时，并取配置与学习预算中的较小值。错误里的“已回复 100 轮”按被拒绝时的计数处理；不会认定它就是服务器的准确上限。缓存不保存 API Key 或对话内容；换账号或端点后可能暂时沿用该 provider/model 的保守预算。缓存写入失败不阻断当前请求。
+
+为避免“双击命令”和“上限错误后反复新建会话”：同一会话内的 `/compact` 动作带执行期去重；自动恢复创建的新会话再次报上限时不会继续链式 fork；自动恢复只绑定本会话真实用户输入的失败轮，不把继承 prompt 或 agent-message 当成新失败输入。普通请求若连续 12 个纯工具轮且已超出模型输出预算，会停止自动续作并要求人工检查未闭合的工具调用或任务目标，避免模型在同一目标上无限循环。手动 `/new` 不受这些自动恢复限制。
+
+`maxInputBytes` 统计的是 DSH 消息、工具等请求字段的 JSON 估算，不是适配器序列化后的 HTTP 包大小或 Token 数，图片编码后的体积可能更大。`/compact` 继续走独立模型摘要路径；普通请求经过保护后如果仍收到轮次错误，现有自动压缩、分叉与单次重发流程继续兜底。
 
 ### `/compact`
 
@@ -38,23 +77,24 @@ DeepSeek Harness Desktop 的 Codex 风格上下文压缩插件，提供 `/compac
 
 插件会按顺序执行：
 
-1. 基于当前历史 fork 出新会话（**不会自动压缩**）；
-2. 新会话使用全新的 session ID，用来重置服务端按 session 统计的模型轮次；
+1. 记录上一条用户输入，自动执行 `/compact` 压缩历史；
+2. 使用本次压缩命令完成事件的明确截点，基于压缩后的有效历史 fork 出使用全新 session ID 的会话；
 3. 新会话标题不追加 `(1)`、`(2)` 之类后缀；
 4. 如果原会话已有选中的模型和思考强度，会在新会话中继承对应配置；
 5. 界面立即切换到新会话；
 6. 如果原会话处于置顶状态，新会话会继承置顶；
-7. 原会话自动归档，从常规会话列表移除。
+7. 原会话自动归档，从常规会话列表移除；
+8. 在新会话重发上一条用户输入的完整原文、图片与文件附件，即使该输入此前已经得到回答。
 
-如果需要压缩后再续接，先手动执行 `/compact`，再执行 `/new`。
+压缩失败时仍会新建会话并重发；读取上一条输入或分叉截点失败时保留原会话并显示原因。明确截点包含摘要的历史替换事件，避免压缩期间到达的后台消息让默认分叉截在摘要提交之前。
 
-当会话收到 xingchi 的 `session_turn_limit_exceeded`（105 轮上限）错误时，插件会自动执行一次 `/compact`，随即自动 `/new` 新开会话并切换界面。若自动压缩失败，仍会直接新建会话，避免卡在报错页；该自动流程每个会话同时只会触发一次。
+当会话收到 xingchi 的 `session_turn_limit_exceeded` 轮次上限错误时，插件会绑定失败轮次的原始用户输入，等待该轮次收尾，再自动执行一次 `/compact`，随即自动 `/new` 新开会话并切换界面，最后自动重发那条因轮数上限而未得到回答的输入。原文空格、换行、图片和文件附件均保留；原输入仍在新会话的有效历史中时，直接基于该输入重新发起回答，避免重复追加；已被摘要替换时，从原始日志恢复完整内容。若自动压缩失败，仍会直接新建会话并重发；重复及延迟到达的同一失败输入通知不会再次开会话或重发；取消归档后，同一旧会话中另一条新输入触发上限时仍可自动恢复。定位原输入失败时保留旧会话并显示原因；重发失败时在新会话显示提示，原输入仍可从归档会话找回。手动 `/new` 则会明确重发上一条用户输入，即使它此前已经得到回答。
 
 当前 DSH 没有永久删除 Session 的公开 API，因此 `/new` 通过“归档原会话”实现删除旧对话入口的效果。旧会话仍可在归档视图中找到并恢复。
 
 ### 自定义压缩模型（左侧栏）
 
-左侧栏新增「压缩模型」面板，点击后列出当前 DSH 已导入的全部模型（按 provider 分组）。选中某个模型后，`/compact` 与 `/new` 生成摘要时会使用该模型，对话本身仍使用你为每个会话选择的模型。选择由 Host 持久化到 `$DSH_HOME/dsh-codex-compact.json`，换浏览器或换设备后仍然生效；选择「跟随会话（默认）」即清除该文件内容，恢复用当前会话最近回答的模型生成摘要。
+左侧栏新增「压缩模型」面板，点击后列出当前 DSH 已导入的全部模型（按 provider 分组）。选中某个模型后，手动 `/compact` 与轮次上限恢复中的自动压缩会使用该模型，对话本身仍使用你为每个会话选择的模型。选择由 Host 持久化到 `$DSH_HOME/dsh-codex-compact.json`，换浏览器或换设备后仍然生效；选择「跟随会话（默认）」即清除该文件内容，恢复用当前会话最近回答的模型生成摘要。
 
 ## 安装
 
@@ -68,10 +108,12 @@ git clone https://github.com/ShenFengDev/dsh-codex-compact.git
 
 ## 实现说明
 
-插件由两部分组成：
+插件的主要模块：
 
-- `index.js`：Host 端。注册 agent 作用域的 `/compact`，替换原生 `/compact`，并拦截压缩摘要请求，把旧历史编码成独立 transcript 后用新的 session ID 请求摘要。
-- `client.js`：Web 客户端。注册 `/new` 命令，以 `increaseTitle: false` fork 新会话，继承模型与思考强度，切换界面，再归档原会话。
+- `turn-guard.js`：纯请求变换，统计用户与模型输出条目，进行历史打包与本地长度摘录。
+- `guard-state.js`：配置持久化及按 provider/model 学习的短期保守预算。
+- `index.js`：Host 端。拦截普通模型请求，注册 `/turn-guard` 与 agent 作用域的 `/compact`，并把模型摘要请求隔离为独立 transcript。
+- `client.js`：Web 客户端。注册 `/new` 命令，先压缩，再以 `increaseTitle: false` fork 新会话，继承模型与思考强度，切换界面并归档原会话，最后调用 Host 接口重发上一条输入；轮次上限自动恢复使用同一流程并绑定失败轮次。
 
 `cordis.patch.yml` 会：
 
@@ -84,7 +126,9 @@ git clone https://github.com/ShenFengDev/dsh-codex-compact.git
 ```text
 dsh-codex-compact/
 ├── client.js              # Web 客户端：/new 命令
-├── index.js               # Host：/compact 命令与摘要隔离
+├── index.js               # Host：请求保护、命令与摘要隔离
+├── turn-guard.js          # 历史打包与本地摘录
+├── guard-state.js         # 配置和预算学习缓存
 ├── cordis.patch.yml       # bundle patch
 ├── package.json
 ├── locale/
@@ -92,7 +136,11 @@ dsh-codex-compact/
 │   └── en.json
 ├── icon.svg
 └── test/
-    └── verify.cjs         # 回归测试
+    ├── verify.cjs         # 回归测试入口
+    ├── fork-boundary.cjs  # 原生分叉边界与首个模型请求回归
+    ├── turn-guard.cjs     # 轮数、字节预算、依赖与受保护内容
+    ├── guard-runtime.cjs  # 原生 LlmRuntime 钩子、配置与预算学习
+    └── inspect-turn-limit.cjs # 指定会话的只读元数据检查
 ```
 
 ## 验证
@@ -104,7 +152,7 @@ $env:ELECTRON_RUN_AS_NODE = '1'
 & "<DeepSeek Harness.exe>" "<path-to-dsh-codex-compact>\test\verify.cjs"
 ```
 
-测试覆盖 patch、manifest、locale、客户端 `/new` 契约、命令注册、参数校验、忙会话保护、原生压缩事务、系统消息与尾部消息保留、取消行为、agent 挂载与卸载清理，以及卸载时等待进行中的摘要请求完成。
+测试覆盖 patch、manifest、locale、客户端 `/new` 契约、轮次上限恢复与失败轮次绑定、切换后单次重发、按失败输入去重及旧会话恢复后的新输入、压缩失败后续接、原文及图片/文件附件完整保留、命令注册、参数校验、忙会话保护、原生压缩事务、压缩中后台消息导致默认分叉漏摘要的复现、明确截点分叉后的首次离线模型请求、系统消息与尾部消息保留、取消行为、agent 挂载与卸载清理，以及卸载时等待进行中的摘要请求完成。
 
 ## 常见问题
 

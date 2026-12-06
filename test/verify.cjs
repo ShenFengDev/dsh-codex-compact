@@ -35,6 +35,10 @@ async function main() {
   assert.ok(!/<(?:script|image|foreignObject|text)\b|\bon\w+\s*=/i.test(icon));
   assert.equal(manifest.exports['./client'], './client.js');
   assert.ok(manifest.files.includes('client.js'));
+  for (const module of ['turn-guard.js', 'guard-state.js']) {
+    assert.ok(manifest.files.includes(module), `missing distributed module ${module}`);
+    assert.ok(fs.existsSync(path.join(root, module)));
+  }
   assert.equal(manifest.dsh.client.platform, 'web');
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-commands'));
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-workspace'));
@@ -66,6 +70,10 @@ async function main() {
     load('@deepseek-ai/dsh-scope'),
     load('@deepseek-ai/dsh-command-compact'),
   ]);
+  await verifyRecoveryRuntime(compactModule, sessionModule, llmModule);
+  await require('./fork-boundary.cjs')();
+  await require('./turn-guard.cjs')();
+  await require('./guard-runtime.cjs')();
   let summaries = 0;
   let captured;
   const capturedAll = [];
@@ -545,6 +553,126 @@ async function main() {
   }
 }
 
+async function verifyRecoveryRuntime(plugin, sessionModule, llm) {
+  const agents = new Map();
+  const listeners = new Map();
+  let rpc;
+  await plugin.apply({
+    agents: { get: id => agents.get(id), list: () => [] },
+    commands: { register: () => () => {} },
+    on: (event, listener) => { listeners.set(event, listener); return () => {}; },
+    effect: fn => { for (const _ of fn()) {} },
+    inject: (_names, fn) => fn({ connection: { rpc: { handle: (_channel, handler) => { rpc = handler; } } } }),
+  });
+  const call = (method, payload, principal = { kind: 'owner' }) => rpc(method, payload, new AbortController().signal, { principal });
+  const source = sessionModule.Session.create(randomUUID());
+  const placement = { surfaceOp: 'append' };
+  const user = content => llm.createUserMessage({ content, source: { kind: 'user', clientTimeZone: 'Asia/Shanghai' } });
+  source.append('turn/start', { turn: 1 });
+  source.append('user/message', user([{ type: 'text', text: 'Earlier answered input' }]), placement);
+  source.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  source.append('turn/start', { turn: 2 });
+  const content = [
+    { type: 'text', text: '  Exact failed input\nKeep all whitespace and blocks.  ' },
+    { type: 'image', attachment: { attachmentId: 'image-fixture', mediaType: 'image/png', bytes: 100, width: 1, height: 1 } },
+    { type: 'text', text: '\nSecond text block' },
+    { type: 'file', attachment: { attachmentId: 'file-fixture', name: 'fixture.txt', bytes: 50 } },
+  ];
+  const original = source.append('user/message', user(content), placement);
+  source.append('user/message', llm.createUserMessage({ content: [{ type: 'text', text: 'Injected context is not user input' }], source: { kind: 'system-prompt' } }), placement);
+  const idle = Promise.withResolvers();
+  agents.set(source.id, { session: source, whenIdle: () => idle.promise });
+  const emitFailure = turn => listeners.get('agent/error')({ agent: agents.get(source.id), turn, error: new Error('session_turn_limit_exceeded') });
+  emitFailure(2);
+  let preparedSettled = false;
+  const preparing = call('prepare-recovery', { sessionId: source.id }).then(result => { preparedSettled = true; return result; });
+  await Promise.resolve();
+  assert.equal(preparedSettled, false);
+  source.append('turn/end', { turn: 2, reason: { kind: 'error', error: { code: 'BAD_REQUEST', message: 'session_turn_limit_exceeded' } } });
+  idle.resolve();
+  const prepared = await preparing;
+  assert.deepEqual(prepared, { ok: true, value: { messageSeq: original.seq, messageId: original.data.id } });
+  console.log('PASS recovery waits for failed-turn settlement and selects the exact user input instead of injected context');
+
+  const delivered = [];
+  const fork = (parent = source) => {
+    const id = randomUUID();
+    const child = sessionModule.Session.create(id, parent.snapshotEvents(), { ...parent.header, id, isSeeded: true }, parent.seq);
+    agents.set(id, { session: child, followup: message => delivered.push(message) });
+    return child;
+  };
+  const target = fork();
+  const request = { sessionId: target.id, ...prepared.value };
+  assert.equal((await call('resend-recovery', request, { kind: 'viewer' })).ok, false);
+  assert.equal(delivered.length, 0);
+  assert.equal((await call('resend-recovery', request)).ok, true);
+  assert.deepEqual(delivered[0].content, []);
+  assert.equal(delivered[0].source.kind, 'retry');
+  assert.deepEqual(target.deriveMessages().find(message => message.id === original.data.id).content, content);
+  await Promise.all([call('resend-recovery', request), call('resend-recovery', request)]);
+  assert.equal(delivered.length, 1);
+  assert.equal((await call('resend-recovery', { ...request, messageSeq: original.seq - 1 })).ok, false);
+  assert.equal((await call('resend-recovery', { ...request, messageSeq: -1 })).ok, false);
+  console.log('PASS inherited failed input is retried without duplicating text or attachments, with idempotent Host delivery');
+
+  source.append('user/message', user([{ type: 'text', text: 'Compacted checkpoint' }]), {
+    surfaceOp: { op: 'replace', startSeq: original.seq, endSeq: original.seq },
+    sourceEventSeqs: [original.seq],
+  });
+  const compactedTarget = fork();
+  assert.equal(compactedTarget.deriveMessages().some(message => message.id === original.data.id), false);
+  await call('resend-recovery', { sessionId: compactedTarget.id, ...prepared.value });
+  assert.deepEqual(delivered[1].content, content);
+  assert.equal(delivered[1].source.kind, 'user');
+  assert.equal(source.eventAt(original.seq).data.id, original.data.id);
+  console.log('PASS compacted-away input is restored losslessly with ordered text, images and files from the original log');
+
+  source.append('turn/start', { turn: 3 });
+  source.append('user/message', user([{ type: 'text', text: 'Later user input must not replace the failed input' }]), placement);
+  source.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+  assert.deepEqual((await call('prepare-recovery', { sessionId: source.id })).value, prepared.value);
+  const laterTarget = fork();
+  await call('resend-recovery', { sessionId: laterTarget.id, ...prepared.value });
+  assert.deepEqual(delivered[2].content, content);
+  console.log('PASS later user input cannot replace the prompt associated with the failed turn');
+
+  const manualSource = fork();
+  agents.get(manualSource.id).whenIdle = async () => {};
+  manualSource.append('turn/start', { turn: 4 });
+  const latest = manualSource.append('user/message', user(content), placement);
+  manualSource.append('turn/end', { turn: 4, reason: { kind: 'completed' } });
+  manualSource.append('user/message', user([{ type: 'text', text: 'Summary replacement is not the previous input' }]), {
+    surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 },
+    sourceEventSeqs: [1],
+  });
+  const manualPrepared = await call('prepare-recovery', { sessionId: manualSource.id, trigger: 'manual' });
+  assert.deepEqual(manualPrepared, { ok: true, value: { messageSeq: latest.seq, messageId: latest.data.id, repeat: true } });
+  const manualTarget = fork(manualSource);
+  const beforeManual = delivered.length;
+  await call('resend-recovery', { sessionId: manualTarget.id, ...manualPrepared.value });
+  assert.equal(delivered.length, beforeManual + 1);
+  assert.deepEqual(delivered.at(-1).content, content);
+  assert.equal(delivered.at(-1).source.kind, 'user');
+  assert.equal(delivered.at(-1).source.clientTimeZone, 'Asia/Shanghai');
+  console.log('PASS manual /new without an error resends the latest real user input and all attachments, even after an answer');
+
+  const boundaryRequest = { sessionId: source.id, commandId: 'fixture-compact-boundary' };
+  source.append('command/run', { commandId: boundaryRequest.commandId, name: 'compact', args: '', source: { kind: 'user' } });
+  assert.equal((await call('recovery-boundary', boundaryRequest)).ok, false);
+  const done = source.append('command/done', { commandId: boundaryRequest.commandId, kind: 'success' });
+  source.append('user/message', user([{ type: 'text', text: 'Later input is outside the completed command boundary' }]), placement);
+  assert.deepEqual(await call('recovery-boundary', boundaryRequest), { ok: true, value: { atSeq: done.seq } });
+  assert.deepEqual(await call('recovery-boundary', { sessionId: source.id }), { ok: true, value: { atSeq: source.seq - 1 } });
+  assert.equal((await call('recovery-boundary', boundaryRequest, { kind: 'viewer' })).ok, false);
+  assert.equal((await call('recovery-boundary', { ...boundaryRequest, commandId: 'unknown-command' })).ok, false);
+  assert.equal((await call('recovery-boundary', { ...boundaryRequest, commandId: 3 })).ok, false);
+  source.append('command/run', { commandId: 'other-command', name: 'permission', args: '', source: { kind: 'user' } });
+  source.append('command/done', { commandId: 'other-command', kind: 'success' });
+  assert.equal((await call('recovery-boundary', { sessionId: source.id, commandId: 'other-command' })).ok, false);
+  assert.equal((await call('recovery-boundary', { sessionId: 'missing-session' })).ok, false);
+  console.log('PASS recovery boundary uses the matching settled compact command, excludes later input and validates owner access');
+}
+
 async function verifyClientRuntime(clientSource) {
   const vm = require('node:vm');
   const storage = new Map();
@@ -583,6 +711,13 @@ async function verifyClientRuntime(clientSource) {
   const pinned = [];
   const selectedModels = [];
   const notices = [];
+  const recoveryCalls = [];
+  const flow = [];
+  let compactFailure = null;
+  let recoveryPrepareShouldFail = false;
+  let recoveryResendShouldFail = false;
+  let recoveryBoundaryShouldFail = false;
+  let failedInputId = 'failed-input';
   let pinnedSourceIds = [];
   let sourceModelDirectoryState = null;
   let sourceSessionProjection = null;
@@ -614,7 +749,11 @@ let hostRoute = null;
         return {
           execute: async (sessionId, line, attachments) => {
             commandsExecuted.push({ sessionId, line, attachments });
-            return { ok: true, value: { result: { kind: 'success' } } };
+            flow.push('compact');
+            if (compactFailure === 'throw') throw new Error('compact transport failed');
+            const commandId = `cmd-${commandsExecuted.length}`;
+            if (compactFailure) return { ok: true, value: { commandId, result: { kind: 'error', text: 'compact failed' } } };
+            return { ok: true, value: { commandId, result: { kind: 'success' } } };
           },
         };
       }
@@ -701,7 +840,7 @@ let hostRoute = null;
       }),
     },
     uiWorkspace: {
-      openSession: id => opened.push(id),
+      openSession: id => { opened.push(id); flow.push('open'); },
     },
     workspaces: {
       list: { getSnapshot: () => ({ pinnedSessionIds: pinnedSourceIds }) },
@@ -717,6 +856,24 @@ let hostRoute = null;
     connection: {
       rpc: {
         call: async (_channel, method, payload) => {
+          if (method === 'prepare-recovery' || method === 'resend-recovery') {
+            recoveryCalls.push({ method, payload });
+            flow.push(method);
+            if ((method === 'prepare-recovery' && recoveryPrepareShouldFail)
+              || (method === 'resend-recovery' && recoveryResendShouldFail)) {
+              return { ok: false, error: { message: 'recovery failed' } };
+            }
+            return { ok: true, value: method === 'prepare-recovery'
+              ? { messageId: failedInputId, messageSeq: 42, ...(payload.trigger === 'manual' ? { repeat: true } : {}) }
+              : { accepted: true } };
+          }
+          if (method === 'recovery-boundary') {
+            recoveryCalls.push({ method, payload });
+            flow.push(method);
+            return recoveryBoundaryShouldFail
+              ? { ok: false, error: { message: 'boundary unavailable' } }
+              : { ok: true, value: { atSeq: 73 } };
+          }
           if (method === 'get') return { ok: true, value: { route: hostRoute } };
           if (method === 'set') {
             hostRoute = payload && payload.provider && payload.model
@@ -767,6 +924,7 @@ let hostRoute = null;
   emitApiError('s1', 'some unrelated failure');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(commandsExecuted.length, beforeAuto.commands);
+  flow.length = 0;
   emitApiError('s1', 'xingchi API error (400): {"code":"session_turn_limit_exceeded","message":"当前会话模型已回复 105 轮，达到上限。"}');
   emitApiError('s1', 'session_turn_limit_exceeded again while recovery is running');
   for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
@@ -776,23 +934,93 @@ let hostRoute = null;
   assert.equal(opened.length, beforeAuto.opened + 1);
   assert.equal(archived.length, beforeAuto.archived + 1);
   assert.equal(forked.at(-1).sessionId, 's1');
+  assert.deepEqual(flow, ['prepare-recovery', 'compact', 'recovery-boundary', 'open', 'resend-recovery']);
+  assert.equal(JSON.stringify(recoveryCalls.at(-1)), JSON.stringify({
+    method: 'resend-recovery', payload: { sessionId: 'child-1', messageId: 'failed-input', messageSeq: 42 },
+  }));
+  emitApiError('s1', 'session_turn_limit_exceeded delayed duplicate');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(forked.length, beforeAuto.forked + 1);
+  assert.equal(recoveryCalls.length, 4);
+  assert.equal(recoveryCalls.at(-1).method, 'prepare-recovery');
+  assert.equal(forked.at(-1).atSeq, 73);
+  failedInputId = 'new-failed-input-after-unarchive';
+  emitApiError('s1', 'session_turn_limit_exceeded for another input');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(forked.length, beforeAuto.forked + 2);
+  assert.equal(recoveryCalls.at(-1).payload.messageId, failedInputId);
+  emitApiError('s1', 'session_turn_limit_exceeded delayed duplicate for another input');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(forked.length, beforeAuto.forked + 2);
+  failedInputId = 'failed-input';
+  console.log('PASS recovery deduplicates each failed input while restored source sessions can recover a new failed input');
 
-  // Verify /new forks without title suffix, inherits model + reasoningEffort
-  // + pin state, opens child, and archives source — and never compacts.
+  for (const failure of ['result', 'throw']) {
+    compactFailure = failure;
+    flow.length = 0;
+    emitApiError(`compact-${failure}`, 'session_turn_limit_exceeded');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(flow, ['prepare-recovery', 'compact', 'recovery-boundary', 'open', 'resend-recovery']);
+    assert.equal(forked.at(-1).atSeq, 73);
+    assert.deepEqual(JSON.parse(JSON.stringify(recoveryCalls.at(-2).payload)), {
+      sessionId: `compact-${failure}`,
+      ...(failure === 'throw' ? {} : { commandId: `cmd-${commandsExecuted.length}` }),
+    });
+  }
+  compactFailure = null;
+  console.log('PASS compaction errors and transport exceptions still open the child at an explicit boundary and resend');
+
+  recoveryBoundaryShouldFail = true;
+  const beforeBoundaryFailure = { forks: forked.length, archives: archived.length };
+  emitApiError('boundary-failed', 'session_turn_limit_exceeded');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(forked.length, beforeBoundaryFailure.forks);
+  assert.equal(archived.length, beforeBoundaryFailure.archives);
+  assert.equal(notices.at(-1).id, 'boundary-failed');
+  assert.equal(notices.at(-1).text, 'boundary unavailable');
+  recoveryBoundaryShouldFail = false;
+
+  recoveryPrepareShouldFail = true;
+  const forkedBeforePrepareFail = forked.length;
+  emitApiError('prepare-failed', 'session_turn_limit_exceeded');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(forked.length, forkedBeforePrepareFail);
+  assert.equal(notices.at(-1).id, 'prepare-failed');
+  assert.equal(notices.at(-1).text, 'auto.prepareFailedrecovery failed');
+  recoveryPrepareShouldFail = false;
+
+  recoveryResendShouldFail = true;
+  emitApiError('resend-failed', 'session_turn_limit_exceeded');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(notices.at(-1).id, 'child-1');
+  assert.equal(notices.at(-1).text, 'auto.resendFailedrecovery failed');
+  recoveryResendShouldFail = false;
+  console.log('PASS missing original input keeps the source open; resend rejection is shown on the child');
+
+  // Verify /new compacts, inherits selection and pin state, opens the child and resends.
   sourceSessionProjection = { next: { provider: 'p1', model: 'm1', reasoningEffort: 'high' }, lastUsed: null };
   pinnedSourceIds = ['s1'];
   const compactCallsBeforeNew = commandsExecuted.length;
+  const recoveryCallsBeforeNew = recoveryCalls.length;
   const forkedBeforeNew = forked.length;
   const openedBeforeNew = opened.length;
   const pinnedBeforeNew = pinned.length;
   const archivedBeforeNew = archived.length;
   const selectedBeforeNew = selectedModels.length;
+  flow.length = 0;
   registeredNew.ui.run({ sessionId: 's1' });
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(commandsExecuted.length, compactCallsBeforeNew, '/new must not invoke /compact');
-  assert.equal(JSON.stringify(forked.slice(forkedBeforeNew)), JSON.stringify([{ sessionId: 's1', increaseTitle: false }]));
+  assert.equal(commandsExecuted.length, compactCallsBeforeNew + 1, '/new must invoke /compact once');
+  assert.equal(recoveryCalls.length, recoveryCallsBeforeNew + 3, '/new must prepare input, resolve the completed compaction boundary and resend');
+  assert.deepEqual(flow, ['prepare-recovery', 'compact', 'recovery-boundary', 'open', 'resend-recovery']);
+  assert.equal(JSON.stringify(recoveryCalls.slice(recoveryCallsBeforeNew)), JSON.stringify([
+    { method: 'prepare-recovery', payload: { sessionId: 's1', trigger: 'manual' } },
+    { method: 'recovery-boundary', payload: { sessionId: 's1', commandId: `cmd-${commandsExecuted.length}` } },
+    { method: 'resend-recovery', payload: { sessionId: 'child-1', messageId: 'failed-input', messageSeq: 42, repeat: true } },
+  ]));
+  assert.equal(JSON.stringify(forked.slice(forkedBeforeNew)), JSON.stringify([{ sessionId: 's1', increaseTitle: false, atSeq: 73 }]));
   assert.equal(JSON.stringify(selectedModels.slice(selectedBeforeNew)), JSON.stringify([
     { sessionId: 'child-1', provider: 'p1', model: 'm1', reasoningEffort: 'high' },
   ]));

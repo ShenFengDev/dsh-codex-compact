@@ -4,22 +4,26 @@ window.__ModuleLoader__.load({
     const zh = {
       'command.compact.failed': '压缩命令执行失败',
       'command.new.label': '新建会话',
-      'command.new.description': '静默开启无后缀的新会话（继承置顶、模型与思考强度），并归档原会话；不会自动压缩',
+      'command.new.description': '先压缩历史，再切换到无后缀的新会话并重发上一条用户输入；继承置顶、模型与思考强度，并归档原会话',
       'command.new.failed': '新建会话失败',
       'command.new.noCompletedTurn': '当前会话还没有已完成的对话轮次，请先完成一轮对话后再试',
       'command.new.modelFailed': '新会话已开启，但继承模型或思考强度失败：',
       'command.new.pinFailed': '新会话已开启，但继承置顶状态失败：',
-      'auto.compactFailed': '自动压缩失败，已直接新建会话：',
+      'auto.compactFailed': '历史压缩失败，仍将新建会话：',
+      'auto.prepareFailed': '读取待重发输入失败，原会话已保留：',
+      'auto.resendFailed': '新会话已开启，但重发失败，原输入仍保留在旧会话：',
     };
     const en = {
       'command.compact.failed': 'Could not execute compaction command',
       'command.new.label': 'New session',
-      'command.new.description': 'Silently switch to an unsuffixed session (preserving pin, model, and reasoning effort) and archive the original; no automatic compaction',
+      'command.new.description': 'Compact history, switch to an unsuffixed session and resend the previous user input; preserve pin, model and reasoning effort, and archive the original',
       'command.new.failed': 'Could not create a new session',
       'command.new.noCompletedTurn': 'This conversation has no completed turn to carry over yet',
       'command.new.modelFailed': 'Switched to the new session, but failed to inherit model or reasoning effort: ',
       'command.new.pinFailed': 'Switched to the new session, but failed to inherit pin state: ',
-      'auto.compactFailed': 'Automatic compaction failed; started a new session directly: ',
+      'auto.compactFailed': 'History compaction failed; a new session will still be created: ',
+      'auto.prepareFailed': 'Could not read the input to resend; the original session is preserved: ',
+      'auto.resendFailed': 'Opened the new session, but resend failed; the original input remains in the old session: ',
     };
 
     const errorText = (error) => (typeof error?.message === 'string' ? error.message : String(error));
@@ -66,21 +70,56 @@ window.__ModuleLoader__.load({
           return normalizeSelection(dirSnapshot?.current);
         };
 
-        const newSession = (sourceId, { compact = false } = {}) => {
+        const compacting = new Set();
+        const recoveredInputs = new Set();
+        const recoveredChildren = new Set();
+        const newSession = (sourceId, { compact = false, resend = false, manual = false } = {}) => {
           let activeSessionId = sourceId;
           return (async () => {
-            if (compact) {
-              const result = await ctx.remote.commands.execute(sourceId, '/compact', []);
-              if (!result.ok || result.value === undefined || result.value.result?.kind === 'error') {
-                const detail = !result.ok
-                  ? result.error?.message
-                  : result.value?.result?.text;
-                if (detail) notify(sourceId, t('auto.compactFailed') + detail);
+            let recovery;
+            let recoveryKey;
+            if (resend) {
+              const prepared = await ctx.connection.rpc.call('/codex-compact', 'prepare-recovery', {
+                sessionId: sourceId,
+                ...(manual ? { trigger: 'manual' } : {}),
+              });
+              if (!prepared.ok) {
+                notify(sourceId, t('auto.prepareFailed') + prepared.error.message);
+                return;
               }
+              recovery = prepared.value;
+              if (!manual) {
+                recoveryKey = JSON.stringify([sourceId, recovery.messageId]);
+                if (recoveredInputs.has(recoveryKey)) return;
+              }
+            }
+            let forkBoundary;
+            if (compact) {
+              let compactCommandId;
+              try {
+                const result = await ctx.remote.commands.execute(sourceId, '/compact', []);
+                if (result.ok) compactCommandId = result.value?.commandId;
+                if (!result.ok || result.value === undefined || result.value.result?.kind === 'error') {
+                  const detail = !result.ok ? result.error?.message : result.value?.result?.text;
+                  notify(sourceId, t('auto.compactFailed') + (detail || t('command.compact.failed')));
+                }
+              } catch (error) {
+                notify(sourceId, t('auto.compactFailed') + errorText(error));
+              }
+              const boundary = await ctx.connection.rpc.call('/codex-compact', 'recovery-boundary', {
+                sessionId: sourceId,
+                ...(compactCommandId === undefined ? {} : { commandId: compactCommandId }),
+              });
+              if (!boundary.ok) throw new Error(boundary.error.message);
+              forkBoundary = boundary.value.atSeq;
             }
             const wasPinned = ctx.workspaces?.list?.getSnapshot?.()?.pinnedSessionIds?.includes(sourceId) ?? false;
             const sourceModel = readModelSelection(sourceId);
-            const childId = await ctx.sessions.fork({ sessionId: sourceId, increaseTitle: false });
+            const childId = await ctx.sessions.fork({
+              sessionId: sourceId,
+              increaseTitle: false,
+              ...(forkBoundary === undefined ? {} : { atSeq: forkBoundary }),
+            });
             let modelWarning = null;
             if (sourceModel) {
               try {
@@ -107,7 +146,24 @@ window.__ModuleLoader__.load({
                 notify(activeSessionId, t('command.new.pinFailed') + errorText(pinError));
               }
             }
-            await ctx.workspaces.archiveSession(sourceId, { stopActivity: true });
+            try {
+              await ctx.workspaces.archiveSession(sourceId, { stopActivity: true });
+            } catch (error) {
+              notify(activeSessionId, errorText(error));
+            }
+            if (recovery) {
+              try {
+                const result = await ctx.connection.rpc.call('/codex-compact', 'resend-recovery', { sessionId: childId, ...recovery });
+                if (!result.ok) notify(activeSessionId, t('auto.resendFailed') + result.error.message);
+              } catch (error) {
+                notify(activeSessionId, t('auto.resendFailed') + errorText(error));
+              }
+            }
+            if (recoveryKey) {
+              recoveredInputs.add(recoveryKey);
+              recoveredChildren.add(childId);
+            }
+            return childId;
           })().catch((error) => {
             const code = error?.rpcError?.code;
             const msg = errorText(error);
@@ -122,9 +178,9 @@ window.__ModuleLoader__.load({
         ctx.effect(() => {
           const autoSessions = new Set();
           const dispose = ctx.remote?.$on?.('api-session/error', (sessionId, message) => {
-            if (!sessionId || !isTurnLimitMessage(message) || autoSessions.has(sessionId)) return;
+            if (!sessionId || !isTurnLimitMessage(message) || autoSessions.has(sessionId) || recoveredChildren.has(sessionId)) return;
             autoSessions.add(sessionId);
-            void newSession(sessionId, { compact: true }).finally(() => {
+            void newSession(sessionId, { compact: true, resend: true }).finally(() => {
               autoSessions.delete(sessionId);
             });
           });
@@ -137,18 +193,22 @@ window.__ModuleLoader__.load({
           ui: {
             kind: 'action',
             run: (session) => {
+              const sessionId = session.sessionId;
+              if (compacting.has(sessionId)) return;
+              compacting.add(sessionId);
               void (async () => {
-                const sourceId = session.sessionId;
-                const result = await ctx.remote.commands.execute(sourceId, '/compact', []);
+                const result = await ctx.remote.commands.execute(sessionId, '/compact', []);
                 if (!result.ok) {
-                  notify(sourceId, result.error?.message || t('command.compact.failed'));
+                  notify(sessionId, result.error?.message || t('command.compact.failed'));
                   return;
                 }
                 if (result.value === undefined) {
-                  notify(sourceId, t('command.compact.failed'));
+                  notify(sessionId, t('command.compact.failed'));
                 }
               })().catch((error) => {
-                notify(session.sessionId, errorText(error));
+                notify(sessionId, errorText(error));
+              }).finally(() => {
+                compacting.delete(sessionId);
               });
             },
           },
@@ -161,7 +221,7 @@ window.__ModuleLoader__.load({
           available: () => true,
           ui: {
             kind: 'action',
-            run: (session) => { newSession(session.sessionId); },
+            run: (session) => { void newSession(session.sessionId, { compact: true, resend: true, manual: true }); },
           },
         }), 'codex-compact: /new action');
 

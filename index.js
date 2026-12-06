@@ -3,6 +3,8 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { guardToolCalls } from './stream-guard.js';
+import { prepareGuardRequest } from './turn-guard.js';
+import { createGuardState, matchesGuardProvider, normalizeGuardSettings } from './guard-state.js';
 
 export const SUMMARY_BUDGET = {
   transcriptChars: 120_000,
@@ -216,6 +218,15 @@ export const inject = ['commands', 'compaction', 'llm', 'agents'];
 export async function apply(ctx, config = {}) {
   const isolated = new WeakSet();
   const active = new Set();
+  const failedInputs = new WeakMap();
+  const guarded = new WeakSet();
+  const guardStats = new Map();
+  const toolOnlyStreaks = new Map();
+  const streakKey = options => options.sessionId ?? `${options.provider}/${options.model}`;
+  const guardState = await createGuardState(
+    join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-codex-turn-guard.json'),
+    config.turnGuard,
+  );
   // Compression model persisted in the profile patch, not browser localStorage.
   let savedRoute = normalizeRoute(config);
   const resolveBudget = async options => {
@@ -309,6 +320,60 @@ export async function apply(ctx, config = {}) {
       yield* streamRollingSummary(options, budget);
     }
   };
+  const protectRequest = async function* (options, next) {
+    const settings = guardState.settings;
+    if (guarded.has(options) || options.purpose === 'compaction'
+      || !settings.historyPacking || !matchesGuardProvider(options.provider, settings)) {
+      yield* next();
+      return;
+    }
+    const prepared = prepareGuardRequest(options, {
+      ...settings,
+      ...guardState.limits(options.provider, options.model),
+    });
+    const statusKey = options.sessionId ?? `${options.provider}/${options.model}`;
+    guardStats.delete(statusKey);
+    guardStats.set(statusKey, { provider: options.provider, model: options.model, ...prepared.stats });
+    if (guardStats.size > 100) guardStats.delete(guardStats.keys().next().value);
+    const streak = toolOnlyStreaks.get(streakKey(options)) ?? 0;
+    const toolOnly = options.messages.length > 0
+      && options.messages.at(-1)?.role === 'tool'
+      && options.messages.slice(-8).filter(message => message.role === 'assistant')
+        .every(message => message.content.every(block => block.type === 'tool-call'));
+    const nextStreak = toolOnly ? streak + 1 : 0;
+    const streakIdentity = streakKey(options);
+    toolOnlyStreaks.set(streakIdentity, nextStreak);
+    if (toolOnlyStreaks.size > 100) toolOnlyStreaks.delete(toolOnlyStreaks.keys().next().value);
+    const circuitBroken = settings.maxModelTurns > 0 && nextStreak >= 12
+      && prepared.stats.beforeTurns.model > settings.maxModelTurns;
+    if (circuitBroken) {
+      guardStats.set(statusKey, { provider: options.provider, model: options.model, ...prepared.stats, circuitBroken: true });
+      yield {
+        type: 'finish',
+        reason: { kind: 'error', failure: {
+          code: 'TURN_GUARD_CIRCUIT_OPEN',
+          message: `连续 ${nextStreak} 个纯工具轮次已超过 ${settings.maxModelTurns} 个模型输出预算，停止自动续作。请人工检查未闭合的工具调用或任务目标。`,
+          status: 400,
+        } },
+      };
+      return;
+    }
+    const settled = Promise.withResolvers();
+    active.add(settled.promise);
+    try {
+      if (prepared.changed) guarded.add(prepared.options);
+      const stream = prepared.changed ? ctx.llm.stream(prepared.options) : next();
+      for await (const chunk of stream) {
+        if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
+          await guardState.observe(options.provider, options.model, chunk.reason.failure, prepared.stats.afterTurns);
+        }
+        yield chunk;
+      }
+    } finally {
+      active.delete(settled.promise);
+      settled.resolve();
+    }
+  };
   const runCompaction = async (invocation, route) => {
     const backend = ctx.compaction;
     const engine = route ? Object.create(backend) : backend;
@@ -380,6 +445,47 @@ export async function apply(ctx, config = {}) {
     description: '压缩较早的对话为工作摘要，保留当前会话',
     handler,
   };
+  const updateGuardSettings = async value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('保护配置必须是对象');
+    const current = guardState.settings;
+    const normalized = normalizeGuardSettings({ ...current, ...value });
+    for (const key of Object.keys(value)) {
+      if (!Object.hasOwn(current, key)) throw new Error(`未知保护选项：${key}`);
+      if (JSON.stringify(normalized[key]) !== JSON.stringify(value[key])) throw new Error(`保护选项值无效：${key}`);
+    }
+    return guardState.configure(normalized);
+  };
+  const guardStatus = sessionId => ({
+    settings: guardState.settings,
+    lastRequest: guardStats.get(sessionId) ?? null,
+    learned: guardStats.has(sessionId)
+      ? guardState.limits(guardStats.get(sessionId).provider, guardStats.get(sessionId).model) : {},
+  });
+  const guardDefinition = {
+    definitionId: 'dsh-codex-compact/turn-guard',
+    name: 'turn-guard',
+    description: '查看星驰主动保护状态，或设置用户轮数、模型输出预算与本地压缩参数',
+    input: { hint: 'maxTurns:15 maxModelTurns:15 | historyPacking:false | reset' },
+    handler: async invocation => {
+      try {
+        const args = invocation.rawInput.trim();
+        if (args === 'reset') await guardState.configure(normalizeGuardSettings(config.turnGuard));
+        else if (args) {
+          const values = {};
+          for (const part of args.split(/\s+/)) {
+            const at = part.indexOf(':');
+            if (at <= 0) throw new Error('用法：/turn-guard [选项:值 ...] 或 /turn-guard reset');
+            const key = part.slice(0, at);
+            const raw = part.slice(at + 1);
+            values[key] = key === 'providers' ? raw ? raw.split(',') : []
+              : raw === 'true' ? true : raw === 'false' ? false : /^\d+$/.test(raw) ? Number(raw) : raw;
+          }
+          await updateGuardSettings(values);
+        }
+        return { kind: 'success', text: `星驰请求前保护（字节数为 DSH 请求估算）：\n${JSON.stringify(guardStatus(invocation.agent.session.id), null, 2)}` };
+      } catch (error) { return { kind: 'error', text: diagnostic(error) }; }
+    },
+  };
   const mounts = new Map();
   const cleanups = new Set();
   const disposeMount = fiber => {
@@ -396,7 +502,10 @@ export async function apply(ctx, config = {}) {
     const fiber = agent.ctx.plugin({
       name: 'codex-compact-scoped-command',
       inject: ['commands'],
-      apply(child) { child.commands.register(definition); },
+      apply(child) {
+        child.commands.register(definition);
+        child.commands.register(guardDefinition);
+      },
     });
     mounts.set(agent, fiber);
     try {
@@ -410,8 +519,28 @@ export async function apply(ctx, config = {}) {
   ctx.effect(function* () {
     yield ctx.on('llm/stream', guardToolCalls);
     yield ctx.on('llm/stream', interceptSummary);
+    yield ctx.on('llm/stream', protectRequest);
+    yield ctx.on('agent/error', ({ agent, turn, error }) => {
+      if (!/session_turn_limit_exceeded|达到上限|reached \d+ model turns/i.test(errorChain(error).join(' '))) return;
+      failedInputs.delete(agent.session);
+      let input;
+      for (let seq = agent.session.seq - 1; seq >= 0; seq -= 1) {
+        const event = agent.session.eventAt(seq);
+        if (event?.type === 'turn/start') {
+          if (event.data.turn === turn && input && input.messageSeq >= agent.session.inheritedEventCount) {
+            failedInputs.set(agent.session, input);
+          }
+          break;
+        }
+        if (!input && event?.type === 'user/message' && event.surfaceOp === 'append'
+          && event.data.source.kind === 'user' && event.data.content.length > 0) {
+          input = { messageSeq: seq, messageId: event.data.id };
+        }
+      }
+    });
     yield async () => { await Promise.allSettled(active); };
     yield ctx.commands.register(definition);
+    yield ctx.commands.register(guardDefinition);
     yield async () => {
       const disposals = [...mounts.values()].map(disposeMount);
       mounts.clear();
@@ -424,6 +553,7 @@ export async function apply(ctx, config = {}) {
       if (fiber) await disposeMount(fiber);
     });
   });
+  const recoveryDeliveries = new WeakMap();
   // Persist the compression model on the Host so it survives browsers and devices.
   ctx.inject(['connection', 'webServer'], scope => {
     scope.connection.rpc.handle('/codex-compact', async (method, payload, signal, peer) => {
@@ -432,6 +562,88 @@ export async function apply(ctx, config = {}) {
       }
       try {
         signal?.throwIfAborted();
+        if (method === 'prepare-recovery') {
+          if (typeof payload?.sessionId !== 'string' || !payload.sessionId) throw new Error('sessionId is required');
+          const agent = ctx.agents.get(payload.sessionId);
+          if (!agent) throw new Error('Recovery source session is not active');
+          let input = failedInputs.get(agent.session);
+          if (payload.trigger === 'manual') {
+            input = undefined;
+            for (let seq = agent.session.seq - 1; seq >= 0; seq -= 1) {
+              const event = agent.session.eventAt(seq);
+              if (event?.type === 'user/message' && event.surfaceOp === 'append'
+                && event.data.source.kind === 'user' && event.data.content.length > 0) {
+                input = { messageSeq: seq, messageId: event.data.id, repeat: true };
+                break;
+              }
+            }
+          }
+          if (!input) throw new Error('No user input was found to resend');
+          await agent.whenIdle();
+          signal?.throwIfAborted();
+          return { ok: true, value: input };
+        }
+        if (method === 'recovery-boundary') {
+          if (typeof payload?.sessionId !== 'string' || !payload.sessionId) throw new Error('sessionId is required');
+          const agent = ctx.agents.get(payload.sessionId);
+          if (!agent) throw new Error('Recovery source session is not active');
+          let atSeq = agent.session.seq - 1;
+          if (payload.commandId !== undefined) {
+            if (typeof payload.commandId !== 'string' || !payload.commandId) throw new Error('commandId must be a nonempty string');
+            const events = agent.session.snapshotEvents();
+            const run = events.findLast(event => event.type === 'command/run' && event.data.commandId === payload.commandId);
+            const done = events.findLast(event => event.type === 'command/done' && event.data.commandId === payload.commandId);
+            if (run?.data.name !== 'compact' || !done || done.seq <= run.seq) throw new Error('Compaction command has not settled');
+            atSeq = done.seq;
+          }
+          if (atSeq < 0) throw new Error('Recovery source session has no events');
+          return { ok: true, value: { atSeq } };
+        }
+        if (method === 'resend-recovery') {
+          if (typeof payload?.sessionId !== 'string' || !payload.sessionId
+            || typeof payload?.messageId !== 'string' || !payload.messageId
+            || !Number.isSafeInteger(payload?.messageSeq) || payload.messageSeq < 0) {
+            throw new Error('sessionId, messageId and messageSeq are required');
+          }
+          const agent = ctx.agents.get(payload.sessionId);
+          if (!agent) throw new Error('Recovery target session is not active');
+          const event = agent.session.eventAt(payload.messageSeq);
+          if (payload.messageSeq >= agent.session.inheritedEventCount
+            || event?.type !== 'user/message' || event.data.id !== payload.messageId
+            || event.data.source.kind !== 'user') throw new Error('Recovery input was not inherited by this session');
+          let delivered = recoveryDeliveries.get(agent.session);
+          if (!delivered) {
+            delivered = new Set();
+            recoveryDeliveries.set(agent.session, delivered);
+          }
+          if (delivered.has(payload.messageId)) return { ok: true, value: { accepted: true } };
+          const inherited = payload.repeat !== true && agent.session.deriveMessages()
+            .findLast(message => message.role === 'user' && message.source.kind === 'user')?.id === payload.messageId;
+          // Empty retry input wakes the inherited prompt without appending its text and attachments twice.
+          const message = {
+            id: randomUUID(),
+            role: 'user',
+            content: inherited ? [] : structuredClone(event.data.content),
+            source: {
+              kind: inherited ? 'retry' : 'user',
+              ...(event.data.source.clientTimeZone ? { clientTimeZone: event.data.source.clientTimeZone } : {}),
+            },
+          };
+          delivered.add(payload.messageId);
+          try {
+            agent.followup(message);
+          } catch (error) {
+            delivered.delete(payload.messageId);
+            throw error;
+          }
+          return { ok: true, value: { accepted: true } };
+        }
+        if (method === 'get-guard') {
+          return { ok: true, value: guardStatus(payload?.sessionId) };
+        }
+        if (method === 'set-guard') {
+          return { ok: true, value: { settings: await updateGuardSettings(payload) } };
+        }
         if (method === 'get') {
           savedRoute = await readSettings(savedRoute);
           return { ok: true, value: { route: savedRoute } };
