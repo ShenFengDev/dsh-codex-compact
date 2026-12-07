@@ -197,7 +197,7 @@ function diagnostic(error) {
 
 function isTransientUpstream(error) {
   const text = errorChain(error).join(' ').toLowerCase();
-  return /upstream[_\s-]?error|upstream service temporarily unavailable|temporarily unavailable|service unavailable|rate[_\s-]?limit|too many requests|\b429\b|\b502\b|\b503\b|\b504\b|network error|econnreset|etimedout|fetch failed|stream[_\s-]*idle[_\s-]*timeout|idle[_\s-]*timeout|pi-ai[^\n]*timeout|stream[^\n]*timeout/i.test(text);
+  return /upstream[_\s-]?error|upstream service temporarily unavailable|temporarily unavailable|service unavailable|rate[_\s-]?limit|too many requests|\b429\b|\b502\b|\b503\b|\b504\b|network error|econnreset|etimedout|fetch failed|stream[_\s-]*idle[_\s-]*timeout|idle[_\s-]*timeout|pi-ai[^\n]*timeout|stream[^\n]*timeout|ended before a terminal response event|stream ended before|terminated/i.test(text);
 }
 
 export const retry = {
@@ -225,6 +225,19 @@ export async function apply(ctx, config = {}) {
   const rotationFailures = new Map();
   const ROTATION_FAILURE_LIMIT = 3;
   const TURN_LIMIT_PATTERN = /session_turn_limit_exceeded|达到上限|reached \d+ model turns/i;
+  const mintRotatedId = identityKey => {
+    let rotatedId = rotatedSessions.get(identityKey);
+    if (rotatedId !== undefined) return rotatedId;
+    if ((rotationFailures.get(identityKey) ?? 0) >= ROTATION_FAILURE_LIMIT) return undefined;
+    rotatedId = `rot-${createHash('sha256').update(identityKey).update(randomUUID()).digest('hex').slice(0, 24)}`;
+    rotatedSessions.set(identityKey, rotatedId);
+    if (rotatedSessions.size > 200) rotatedSessions.delete(rotatedSessions.keys().next().value);
+    return rotatedId;
+  };
+  const invalidateRotatedId = identityKey => {
+    rotatedSessions.delete(identityKey);
+    rotationFailures.set(identityKey, (rotationFailures.get(identityKey) ?? 0) + 1);
+  };
   const toolOnlyStreaks = new Map();
   const streakKey = options => options.sessionId ?? `${options.provider}/${options.model}`;
   const guardState = await createGuardState(
@@ -251,6 +264,17 @@ export async function apply(ctx, config = {}) {
       messageChars: SUMMARY_BUDGET.messageChars,
     };
   };
+  // Compaction summary requests share one rotated upstream identity per
+  // provider/model so the summary stream reuses the upstream prompt cache and
+  // hit turn limits invalidate it just like conversation requests.
+  const summaryRotationKey = options => `${options.provider}\n${options.model}\ncompaction`;
+  const withSummaryRotation = options => {
+    const rotatedId = mintRotatedId(summaryRotationKey(options));
+    if (rotatedId === undefined) return options;
+    const rotated = { ...options, sessionId: rotatedId };
+    isolated.add(rotated);
+    return rotated;
+  };
   const streamRollingSummary = async function* (options, budget) {
     const messages = [...options.messages];
     const system = messages[0]?.role === 'system' ? messages.shift() : undefined;
@@ -264,7 +288,7 @@ export async function apply(ctx, config = {}) {
     if (fragments.length === 0) {
       const request = buildIsolatedEnvelope(options, system, instruction, '');
       isolated.add(request);
-      yield* ctx.llm.stream(request);
+      yield* ctx.llm.stream(withSummaryRotation(request));
       return;
     }
     let cursor = 0;
@@ -303,10 +327,10 @@ export async function apply(ctx, config = {}) {
       const request = buildIsolatedEnvelope(options, system, instruction, `${priorFragment}${batch.join('')}`);
       isolated.add(request);
       if (cursor >= fragments.length) {
-        yield* ctx.llm.stream(request);
+        yield* ctx.llm.stream(withSummaryRotation(request));
         return;
       }
-      priorSummary = await collectSummaryText(ctx.llm.stream(request), options.signal);
+      priorSummary = await collectSummaryText(ctx.llm.stream(withSummaryRotation(request)), options.signal);
     }
   };
   const interceptSummary = async function* (options, next) {
@@ -318,7 +342,7 @@ export async function apply(ctx, config = {}) {
     try {
       const request = isolatedSummaryRequest(options, budget);
       isolated.add(request);
-      yield* ctx.llm.stream(request);
+      yield* ctx.llm.stream(withSummaryRotation(request));
     } catch (error) {
       if (error?.code !== 'COMPACTION_INPUT_TOO_LARGE') throw error;
       yield* streamRollingSummary(options, budget);
@@ -336,15 +360,7 @@ export async function apply(ctx, config = {}) {
       ...guardState.limits(options.provider, options.model),
     });
     const identityKey = `${options.provider}\n${options.model}\n${options.sessionId ?? ''}`;
-    let rotatedId = rotatedSessions.get(identityKey);
-    if (rotatedId === undefined) {
-      const failures = rotationFailures.get(identityKey) ?? 0;
-      if (failures < ROTATION_FAILURE_LIMIT) {
-        rotatedId = `rot-${createHash('sha256').update(identityKey).update(randomUUID()).digest('hex').slice(0, 24)}`;
-        rotatedSessions.set(identityKey, rotatedId);
-        if (rotatedSessions.size > 200) rotatedSessions.delete(rotatedSessions.keys().next().value);
-      }
-    }
+    const rotatedId = mintRotatedId(identityKey);
     const withRotation = options.sessionId === undefined || rotatedId === undefined
       ? prepared.options
       : { ...prepared.options, sessionId: rotatedId };
@@ -389,10 +405,8 @@ export async function apply(ctx, config = {}) {
           await guardState.observe(options.provider, options.model, chunk.reason.failure, prepared.stats.afterTurns);
           if (rotatedId !== undefined && (TURN_LIMIT_PATTERN.test(chunk.reason.failure?.code ?? '')
             || (chunk.reason.failure?.message && TURN_LIMIT_PATTERN.test(chunk.reason.failure.message)))) {
-            rotatedSessions.delete(identityKey);
-            const failures = (rotationFailures.get(identityKey) ?? 0) + 1;
-            rotationFailures.set(identityKey, failures);
-            guardStats.set(statusKey, { ...guardStats.get(statusKey), rotatedAfterLimit: rotatedId, rotationFailures: failures });
+            invalidateRotatedId(identityKey);
+            guardStats.set(statusKey, { ...guardStats.get(statusKey), rotatedAfterLimit: rotatedId, rotationFailures: rotationFailures.get(identityKey) });
           }
         }
         yield chunk;
@@ -427,9 +441,17 @@ export async function apply(ctx, config = {}) {
         };
       } catch (error) {
         if (invocation.signal.aborted) return { kind: 'error', text: '压缩已取消。' };
-        const transient = error?.code === 'summary' && isTransientUpstream(error);
+        const summaryText = errorChain(error).join(' ');
+        if (error?.code === 'summary' && TURN_LIMIT_PATTERN.test(summaryText) && route) {
+          invalidateRotatedId(`${route.provider}\n${route.model}\ncompaction`);
+        }
+        const transient = error?.code === 'summary' && (isTransientUpstream(error) || TURN_LIMIT_PATTERN.test(summaryText));
         if (transient && attempt <= retry.delays.length) {
-          await retry.wait(retry.delays[attempt - 1], invocation.signal);
+          try {
+            await retry.wait(retry.delays[attempt - 1], invocation.signal);
+          } catch {
+            return { kind: 'error', text: '压缩已取消。' };
+          }
           continue;
         }
         const messages = {
@@ -437,7 +459,9 @@ export async function apply(ctx, config = {}) {
           cancelled: '压缩已取消。',
           changed: '压缩期间所选历史发生变化，请重新发起压缩。',
           summary: transient
-            ? '摘要服务暂时不可用，已重试仍失败；原有历史完整保留。'
+            ? (TURN_LIMIT_PATTERN.test(summaryText) && !isTransientUpstream(error)
+              ? '摘要请求命中轮次上限，已轮换上游会话标识重试仍失败；请稍后再试或更换摘要模型。'
+              : '摘要服务暂时不可用，已重试仍失败；原有历史完整保留。')
             : '摘要生成失败，原有历史保留。',
           commit: '压缩写入未完整完成，请检查会话状态后重试。',
           persistence: '压缩已完成，但会话保存失败，请检查磁盘或存储服务。',

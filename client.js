@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const zh = {
       'command.compact.failed': '压缩命令执行失败',
       'command.new.label': '新建会话',
-      'command.new.description': '先压缩历史，再切换到无后缀的新会话并重发上一条用户输入；继承置顶、模型与思考强度，并归档原会话',
+      'command.new.description': '切换到无后缀的新会话并重发上一条用户输入；继承置顶、模型与思考强度，并归档原会话',
       'command.new.failed': '新建会话失败',
       'command.new.noCompletedTurn': '当前会话还没有已完成的对话轮次，请先完成一轮对话后再试',
       'command.new.modelFailed': '新会话已开启，但继承模型或思考强度失败：',
@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const en = {
       'command.compact.failed': 'Could not execute compaction command',
       'command.new.label': 'New session',
-      'command.new.description': 'Compact history, switch to an unsuffixed session and resend the previous user input; preserve pin, model and reasoning effort, and archive the original',
+      'command.new.description': 'Switch to an unsuffixed session and resend the previous user input; preserve pin, model and reasoning effort, and archive the original',
       'command.new.failed': 'Could not create a new session',
       'command.new.noCompletedTurn': 'This conversation has no completed turn to carry over yet',
       'command.new.modelFailed': 'Switched to the new session, but failed to inherit model or reasoning effort: ',
@@ -110,8 +110,8 @@ window.__ModuleLoader__.load({
                 sessionId: sourceId,
                 ...(compactCommandId === undefined ? {} : { commandId: compactCommandId }),
               });
-              if (!boundary.ok) throw new Error(boundary.error.message);
-              forkBoundary = boundary.value.atSeq;
+              if (boundary.ok) forkBoundary = boundary.value.atSeq;
+              else notify(sourceId, t('auto.compactFailed') + boundary.error.message);
             }
             const wasPinned = ctx.workspaces?.list?.getSnapshot?.()?.pinnedSessionIds?.includes(sourceId) ?? false;
             const sourceModel = readModelSelection(sourceId);
@@ -221,7 +221,7 @@ window.__ModuleLoader__.load({
           available: () => true,
           ui: {
             kind: 'action',
-            run: (session) => { void newSession(session.sessionId, { compact: true, resend: true, manual: true }); },
+            run: (session) => { void newSession(session.sessionId, { compact: false, resend: true, manual: true }); },
           },
         }), 'codex-compact: /new action');
 

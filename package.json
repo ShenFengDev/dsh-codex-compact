@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-compact",
-  "version": "1.4.3",
+  "version": "1.4.5",
   "private": true,
   "type": "module",
   "description": "星驰请求前轮次保护、本地历史压缩，以及 Codex 风格的 /compact 与 /new。",

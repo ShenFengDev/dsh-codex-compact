@@ -278,6 +278,7 @@ async function main() {
     assert.match(selectedTranscript, /EARLIEST-MESSAGE-END/);
     assert.match(selectedTranscript, /LATEST-SELECTED-END/);
     assert.notEqual(captured.sessionId, session.id);
+    assert.match(captured.sessionId, /^rot-[0-9a-f]{24}$/, 'summary requests share the rotated compaction identity');
     assert.deepEqual(captured.messages.map(message => message.role), ['system', 'user']);
     assert.equal(session.surface.nodes[0], system.seq);
     assert.equal(session.surface.nodes.at(-1), tail.seq);
@@ -307,6 +308,8 @@ async function main() {
         const batchPayloads = batchRequests.map(req => req.messages.at(-1).content.map(b => b.text ?? '').join(''));
         for (const req of batchRequests) {
           assert.notEqual(req.sessionId, fixtureSession.id);
+          assert.match(req.sessionId, /^rot-[0-9a-f]{24}$/);
+          assert.equal(req.sessionId, batchRequests[0].sessionId, 'rolling batches reuse one compaction identity per provider/model');
           assert.deepEqual(req.messages.map(m => m.role), ['user']);
         }
         assert.match(batchPayloads[1], /<compacted-summary>/);
@@ -974,10 +977,12 @@ let hostRoute = null;
   const beforeBoundaryFailure = { forks: forked.length, archives: archived.length };
   emitApiError('boundary-failed', 'session_turn_limit_exceeded');
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(forked.length, beforeBoundaryFailure.forks);
-  assert.equal(archived.length, beforeBoundaryFailure.archives);
+  assert.equal(forked.length, beforeBoundaryFailure.forks + 1, 'boundary failure must not block the fork');
+  assert.equal(archived.length, beforeBoundaryFailure.archives + 1);
+  assert.equal(forked.at(-1).sessionId, 'boundary-failed');
+  assert.equal(forked.at(-1).atSeq, undefined, 'without a boundary the fork uses the native default boundary');
   assert.equal(notices.at(-1).id, 'boundary-failed');
-  assert.equal(notices.at(-1).text, 'boundary unavailable');
+  assert.equal(notices.at(-1).text, 'auto.compactFailedboundary unavailable');
   recoveryBoundaryShouldFail = false;
 
   recoveryPrepareShouldFail = true;
@@ -997,7 +1002,7 @@ let hostRoute = null;
   recoveryResendShouldFail = false;
   console.log('PASS missing original input keeps the source open; resend rejection is shown on the child');
 
-  // Verify /new compacts, inherits selection and pin state, opens the child and resends.
+  // Verify /new forks without compacting, inherits selection and pin state, opens the child and resends.
   sourceSessionProjection = { next: { provider: 'p1', model: 'm1', reasoningEffort: 'high' }, lastUsed: null };
   pinnedSourceIds = ['s1'];
   const compactCallsBeforeNew = commandsExecuted.length;
@@ -1012,15 +1017,14 @@ let hostRoute = null;
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(commandsExecuted.length, compactCallsBeforeNew + 1, '/new must invoke /compact once');
-  assert.equal(recoveryCalls.length, recoveryCallsBeforeNew + 3, '/new must prepare input, resolve the completed compaction boundary and resend');
-  assert.deepEqual(flow, ['prepare-recovery', 'compact', 'recovery-boundary', 'open', 'resend-recovery']);
+  assert.equal(commandsExecuted.length, compactCallsBeforeNew, 'manual /new must not invoke /compact');
+  assert.equal(recoveryCalls.length, recoveryCallsBeforeNew + 2, '/new must prepare input and resend without a compaction boundary');
+  assert.deepEqual(flow, ['prepare-recovery', 'open', 'resend-recovery']);
   assert.equal(JSON.stringify(recoveryCalls.slice(recoveryCallsBeforeNew)), JSON.stringify([
     { method: 'prepare-recovery', payload: { sessionId: 's1', trigger: 'manual' } },
-    { method: 'recovery-boundary', payload: { sessionId: 's1', commandId: `cmd-${commandsExecuted.length}` } },
     { method: 'resend-recovery', payload: { sessionId: 'child-1', messageId: 'failed-input', messageSeq: 42, repeat: true } },
   ]));
-  assert.equal(JSON.stringify(forked.slice(forkedBeforeNew)), JSON.stringify([{ sessionId: 's1', increaseTitle: false, atSeq: 73 }]));
+  assert.equal(JSON.stringify(forked.slice(forkedBeforeNew)), JSON.stringify([{ sessionId: 's1', increaseTitle: false }]));
   assert.equal(JSON.stringify(selectedModels.slice(selectedBeforeNew)), JSON.stringify([
     { sessionId: 'child-1', provider: 'p1', model: 'm1', reasoningEffort: 'high' },
   ]));
