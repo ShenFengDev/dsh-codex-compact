@@ -12,7 +12,7 @@ DeepSeek Harness Desktop 的 Codex 风格 `/compact` 与 `/new` 插件，附带�
 
 **主动轮换**：每个替代 ID 累计携带到 90 条模型输出条目后即退役，下一次请求自动换新 ID——不等撞上 100 轮上限。换 ID 发生在两次请求之间，用户和模型都不会察觉，也不会中断工具链。退役时记录当前会话大小作为新 ID 的起点，因此长会话不会每个请求都换号。
 
-**撞墙兜底**：若某个 ID 仍命中轮次上限，它立即作废，下一次请求换新；连续 3 次换新后仍撞墙则停用该身份的轮换，回退为真实 ID。`/turn-guard` 状态中的 `upstreamSessionId`、`rotationUsed`、`rotationBudget`、`rotationFailures` 可查看当前进度。
+**撞墙兜底**：若某个 ID 仍命中轮次上限，它立即作废，下一次请求换新；轮换本身不会因为多次撞墙而停用——每次撞墙只退役当前那个 ID，下一个 ID 照常铸造，否则真实 ID 会一路爬到上限。每次退役都保留当前会话大小作为新 ID 的起点，所以新 ID 的首个请求不会被长历史误判为超预算。`/turn-guard` 状态中的 `upstreamSessionId`、`rotationUsed`、`rotationBudget`、`rotationFailures` 可查看当前进度。
 
 **请求内容本身不再被改写**：插件只替换 `sessionId`，messages、tools 等字段原样转发，避免任何历史重写影响模型看到的内容。
 

@@ -271,17 +271,21 @@ export async function apply(ctx, config = {}) {
   const rotatedSessions = new Map();
   const rotationFailures = new Map();
   const rotationBase = new Map();
-  const ROTATION_FAILURE_LIMIT = 3;
   // Rotate proactively before the upstream counter reaches its ceiling: the
   // swap happens between requests, so neither the user nor the model sees it.
   const PROACTIVE_ROTATION_TURNS = 90;
   const TURN_LIMIT_PATTERN = /session_turn_limit_exceeded|达到上限|reached \d+ model turns/i;
-  const mintRotatedId = identityKey => {
+  // A rotated id always opens a fresh upstream counter, so a turn-limit failure
+  // retires that one id and the next request mints another; never disable
+  // rotation itself, or the real id climbs to the ceiling unopposed.
+  const mintRotatedId = (identityKey, turns) => {
     let rotatedId = rotatedSessions.get(identityKey);
     if (rotatedId !== undefined) return rotatedId;
-    if ((rotationFailures.get(identityKey) ?? 0) >= ROTATION_FAILURE_LIMIT) return undefined;
     rotatedId = `rot-${createHash('sha256').update(identityKey).update(randomUUID()).digest('hex').slice(0, 24)}`;
     rotatedSessions.set(identityKey, rotatedId);
+    // Baseline the new id at the current conversation size: the upstream
+    // counter starts empty, so only what this id carries from now on counts.
+    rotationBase.set(identityKey, turns);
     if (rotatedSessions.size > 200) {
       const oldest = rotatedSessions.keys().next().value;
       rotatedSessions.delete(oldest);
@@ -290,18 +294,11 @@ export async function apply(ctx, config = {}) {
     return rotatedId;
   };
   const invalidateRotatedId = identityKey => {
+    // Keep the baseline: the replacement id inherits this conversation size,
+    // otherwise a long history would look over budget on its first request.
     rotatedSessions.delete(identityKey);
-    rotationBase.delete(identityKey);
     rotationFailures.set(identityKey, (rotationFailures.get(identityKey) ?? 0) + 1);
   };
-  /**
-   * Charge one request's model items against the current upstream identity and
-   * rotate it once the budget is spent. The next request then opens a fresh
-   * upstream counter, so the ceiling is never reached instead of being hit.
-   * @param identityKey - provider, model and local session.
-   * @param turns - model output items this request carries.
-   * @returns the identity to send with the NEXT request.
-   */
   /**
    * Retire the upstream identity once IT has carried the budget's worth of
    * model items. Each identity records the conversation size it started at, so
@@ -437,7 +434,12 @@ export async function apply(ctx, config = {}) {
     // Rotate the upstream session id only: the request itself is forwarded
     // untouched so no history rewriting can change what the model reads.
     const identityKey = `${options.provider}\n${options.model}\n${options.sessionId ?? ''}`;
-    const rotatedId = mintRotatedId(identityKey);
+    // Count what this request carries so the identity can be retired before
+    // the upstream ceiling: the swap lands on the next request, unseen.
+    const modelItems = (options.messages ?? []).reduce((n, message) => (
+      n + (message.role === 'assistant' ? (message.content ?? []).length : 0)
+    ), 0);
+    const rotatedId = mintRotatedId(identityKey, modelItems);
     const withRotation = options.sessionId === undefined || rotatedId === undefined
       ? options
       : { ...options, sessionId: rotatedId };
@@ -458,11 +460,6 @@ export async function apply(ctx, config = {}) {
       const rotated = withRotation !== options;
       if (rotated) guarded.add(withRotation);
       const stream = rotated ? ctx.llm.stream(withRotation) : next(withRotation);
-      // Count what this request carries so the identity can be retired before
-      // the upstream ceiling: the swap lands on the next request, unseen.
-      const modelItems = (options.messages ?? []).reduce((n, message) => (
-        n + (message.role === 'assistant' ? (message.content ?? []).length : 0)
-      ), 0);
       let limitHit = false;
       for await (const chunk of stream) {
         if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {

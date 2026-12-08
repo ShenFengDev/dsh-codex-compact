@@ -128,6 +128,19 @@ module.exports = async function verifyGuardRuntime() {
     const learned = (await call('get-guard', { sessionId: session.id })).value.learned.learnedMaxModelTurns;
     // min(rejected 100, sent 31) / 2 = 15: conservative, derived from what we sent.
     assert.equal(learned, 15);
+    // A rotated id must never be permanently disabled: repeated turn-limit
+    // failures each retire one id, and the next request always mints another.
+    rejectTurnLimit = true;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      for await (const _ of ctx.llm.stream(options)) {}
+    }
+    rejectTurnLimit = false;
+    for await (const _ of ctx.llm.stream(options)) {}
+    assert.match(sent.at(-1).sessionId, /^rot-[0-9a-f]{24}$/,
+      'rotation survives more turn-limit failures than the retired-id limit');
+    const afterFailures = sent.at(-1).sessionId;
+    for await (const _ of ctx.llm.stream(options)) {}
+    assert.equal(sent.at(-1).sessionId, afterFailures, 'the recovered id is reused, not re-minted per request');
     const cache = await fs.readFile(path.join(directory, 'dsh-codex-turn-guard.json'), 'utf8');
     assert.doesNotMatch(cache, /CURRENT-REQUEST|ASSISTANT-|USER-/);
     assert.equal((await ctx.commands.execute(agent, '/turn-guard reset', [], signal)).result.kind, 'success');
