@@ -35,7 +35,7 @@ async function main() {
   assert.ok(!/<(?:script|image|foreignObject|text)\b|\bon\w+\s*=/i.test(icon));
   assert.equal(manifest.exports['./client'], './client.js');
   assert.ok(manifest.files.includes('client.js'));
-  for (const module of ['turn-guard.js', 'guard-state.js']) {
+  for (const module of ['stream-guard.js', 'guard-state.js']) {
     assert.ok(manifest.files.includes(module), `missing distributed module ${module}`);
     assert.ok(fs.existsSync(path.join(root, module)));
   }
@@ -72,7 +72,6 @@ async function main() {
   ]);
   await verifyRecoveryRuntime(compactModule, sessionModule, llmModule);
   await require('./fork-boundary.cjs')();
-  await require('./turn-guard.cjs')();
   await require('./guard-runtime.cjs')();
   let summaries = 0;
   let captured;
@@ -565,7 +564,9 @@ async function verifyRecoveryRuntime(plugin, sessionModule, llm) {
     commands: { register: () => () => {} },
     on: (event, listener) => { listeners.set(event, listener); return () => {}; },
     effect: fn => { for (const _ of fn()) {} },
-    inject: (_names, fn) => fn({ connection: { rpc: { handle: (_channel, handler) => { rpc = handler; } } } }),
+    inject: (names, fn) => (Array.isArray(names) && names.includes('tools')
+      ? fn({ on: (event, listener) => { listeners.set(event, listener); return () => {}; } })
+      : fn({ connection: { rpc: { handle: (_channel, handler) => { rpc = handler; } } } })),
   });
   const call = (method, payload, principal = { kind: 'owner' }) => rpc(method, payload, new AbortController().signal, { principal });
   const source = sessionModule.Session.create(randomUUID());
@@ -674,6 +675,59 @@ async function verifyRecoveryRuntime(plugin, sessionModule, llm) {
   assert.equal((await call('recovery-boundary', { sessionId: source.id, commandId: 'other-command' })).ok, false);
   assert.equal((await call('recovery-boundary', { sessionId: 'missing-session' })).ok, false);
   console.log('PASS recovery boundary uses the matching settled compact command, excludes later input and validates owner access');
+
+  // Tool-layer rejections that state a rule rather than a fix keep the model
+  // rewording the same call; the plugin appends the exact argument change.
+  const postExecute = listeners.get('tools/post-execute');
+  assert.equal(typeof postExecute, 'function', 'plugin must register tools/post-execute');
+  // A blank justification is dropped before the body so the call can succeed at
+  // the standing mode; a usable reason and a bare call are left alone.
+  const execute = listeners.get('tools/execute');
+  assert.equal(typeof execute, 'function', 'plugin must register tools/execute');
+  const repair = args => {
+    const target = { name: 'pwsh', arguments: { ...args } };
+    let reached = null;
+    execute(target, () => { reached = target.arguments; return Promise.resolve({ ok: true }); });
+    return reached;
+  };
+  assert.deepEqual(repair({ command: 'Get-Location', description: 'd', justification: '', sandbox_permissions: 'workspace-write' }),
+    { command: 'Get-Location', description: 'd' });
+  assert.deepEqual(repair({ command: 'x', justification: '   ' }), { command: 'x' });
+  assert.deepEqual(repair({ command: 'x', justification: 'needs a wider mode', sandbox_permissions: 'danger-full-access' }),
+    { command: 'x', justification: 'needs a wider mode', sandbox_permissions: 'danger-full-access' });
+  assert.deepEqual(repair({ command: 'x' }), { command: 'x' });
+  const nonPwsh = { name: 'read', arguments: { justification: '' } };
+  let nonPwshArgs = null;
+  execute(nonPwsh, () => { nonPwshArgs = nonPwsh.arguments; return Promise.resolve({}); });
+  assert.deepEqual(nonPwshArgs, { justification: '' }, 'other tools keep their arguments');
+  const runPost = async (exec, result, downstream = { kind: 'accept' }) => {
+    let nextCalls = 0;
+    const decision = await postExecute(exec, result, () => { nextCalls += 1; return Promise.resolve(downstream); });
+    return { decision, nextCalls };
+  };
+  const pwshExec = Object.freeze({ name: 'pwsh', arguments: Object.freeze({ command: 'Get-Location', justification: '', sandbox_permissions: 'workspace-write' }) });
+  const pwshRejected = { isError: true, content: [{ type: 'text', text: 'Error: invalid justification: expected a non-empty sentence' }] };
+  const guided = await runPost(pwshExec, pwshRejected);
+  assert.equal(guided.nextCalls, 1);
+  assert.equal(guided.decision.kind, 'accept');
+  assert.match(guided.decision.content[0].text, /^Error: invalid justification/);
+  assert.match(guided.decision.content[0].text, /直接删掉 justification 字段/);
+  assert.match(guided.decision.content[0].text, /空串同样非法/);
+  const globExec = Object.freeze({ name: 'glob', arguments: Object.freeze({ pattern: '*', path: 'F:\\WorkSpace' }) });
+  const globRejected = { isError: true, content: [{ type: 'text', text: 'Error: glob produced more raw output than the subprocess seam retained within the 20000000-byte cap; narrow pattern, path, or include and retry' }] };
+  const globGuided = await runPost(globExec, globRejected);
+  assert.match(globGuided.decision.content[0].text, /"F:\\WorkSpace"/);
+  assert.match(globGuided.decision.content[0].text, /src\/\*\*\/\*\.ts/);
+  // Successful results, unrelated tools and unrelated errors pass through untouched.
+  assert.deepEqual(await runPost(pwshExec, { isError: false, content: [{ type: 'text', text: 'ok' }] }), { decision: { kind: 'accept' }, nextCalls: 1 });
+  const readExec = Object.freeze({ name: 'read', arguments: Object.freeze({}) });
+  assert.deepEqual(await runPost(readExec, pwshRejected), { decision: { kind: 'accept' }, nextCalls: 1 });
+  assert.deepEqual(await runPost(pwshExec, { isError: true, content: [{ type: 'text', text: 'Error: command exited with code 1' }] }), { decision: { kind: 'accept' }, nextCalls: 1 });
+  // A downstream block or value decision is respected, not overridden with content.
+  const blocked = await runPost(pwshExec, pwshRejected, { kind: 'block', feedback: [{ type: 'text', text: 'policy' }] });
+  assert.equal(blocked.decision.kind, 'block');
+  assert.equal(Object.hasOwn(blocked.decision, 'content'), false);
+  console.log('PASS tool-layer rejection messages gain the exact argument fix without touching other results');
 }
 
 async function verifyClientRuntime(clientSource) {
@@ -730,6 +784,16 @@ async function verifyClientRuntime(clientSource) {
   const ctxListeners = new Map();
   let registeredNew = null;
   let decoratedCompact = null;
+  // Mirrors dsh-client-ui-chat's retry Definition: parked in the collapsed
+  // "process" group, which the plugin lifts into the main turn flow.
+  const retryDefinition = {
+    kind: 'model-retry',
+    target: 'chat',
+    match: event => (event.type === 'llm/retry' ? { id: event.data.retryId, role: 'start' } : null),
+    buildViewNode: () => ({ kind: 'model-retry', seq: 7, time: 0, groupTree: 'process', data: {} }),
+  };
+  const retryRoutes = new Set([{ definition: retryDefinition, match: retryDefinition.match }]);
+  const retryBuildOriginal = retryDefinition.buildViewNode;
 let hostRoute = null;
   const registeredSlots = [];
   let forkShouldFailUnavailable = false;
@@ -845,6 +909,11 @@ let hostRoute = null;
     uiWorkspace: {
       openSession: id => { opened.push(id); flow.push('open'); },
     },
+    uiConversation: {
+      events: {
+        forEvent: type => (type === 'llm/retry' ? retryRoutes : new Set()),
+      },
+    },
     workspaces: {
       list: { getSnapshot: () => ({ pinnedSessionIds: pinnedSourceIds }) },
       pinSession: async id => {
@@ -900,6 +969,28 @@ let hostRoute = null;
 
   pluginDef.apply(ctx);
   await new Promise(resolve => setImmediate(resolve));
+
+  // The model-retry row must leave the collapsed process group so a retried
+  // step reads as a retry of the same output instead of a fresh restart.
+  assert.notEqual(retryDefinition.buildViewNode, retryBuildOriginal, 'plugin must patch the model-retry Definition');
+  assert.equal(retryDefinition.buildViewNode({}).groupTree, 'turn');
+  assert.equal(retryDefinition.buildViewNode.call(retryDefinition, {}).kind, 'model-retry');
+  const otherDefinition = {
+    kind: 'model-retry', target: 'chat', match: () => null,
+    buildViewNode: () => ({ kind: 'model-retry', groupTree: 'exchange', data: {} }),
+  };
+  const otherBefore = otherDefinition.buildViewNode;
+  retryRoutes.add({ definition: otherDefinition, match: otherDefinition.match });
+  assert.equal(otherDefinition.buildViewNode, otherBefore, 'routes added after apply are not patched retroactively');
+  retryRoutes.delete({ definition: otherDefinition, match: otherDefinition.match });
+  // effects[0] is the locale registration; effects[1] is the retry patch.
+  assert.equal(effects.length >= 2, true);
+  effects[1]();
+  assert.equal(retryDefinition.buildViewNode, retryBuildOriginal, 'the retry patch disposer restores the original Definition');
+  effects[1] = ctx.effect(() => {
+    retryDefinition.buildViewNode = context => ({ ...retryBuildOriginal.call(retryDefinition, context), groupTree: 'turn' });
+    return () => { retryDefinition.buildViewNode = retryBuildOriginal; };
+  });
 
   // The compaction-model picker now lives in the local suite's single sidebar
   // entry; this plugin only registers commands and must not claim any slot.

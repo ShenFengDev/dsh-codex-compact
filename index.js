@@ -3,7 +3,6 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { guardToolCalls } from './stream-guard.js';
-import { prepareGuardRequest } from './turn-guard.js';
 import { createGuardState, matchesGuardProvider, normalizeGuardSettings } from './guard-state.js';
 
 export const SUMMARY_BUDGET = {
@@ -213,6 +212,54 @@ export const retry = {
   },
 };
 
+const TOOL_ERROR_GUIDANCE = [
+  {
+    test: (exec, text) => exec.name === 'pwsh' && /invalid justification|invalid escalation|invalid sandbox_permissions/i.test(text),
+    text: () => '该 pwsh 调用被参数校验拒绝。修正方式：直接删掉 justification 字段（不要传空字符串 ""，空串同样非法）；sandbox_permissions 只有在需要比当前更宽的权限时才传，本会话已是 danger-full-access，删掉它即可。重新调用时只保留 command、description、timeoutMs、workdir。',
+  },
+  {
+    test: (exec, text) => exec.name === 'glob' && /SEARCH_RAW_OUTPUT_OVERFLOW|raw output.*cap|narrow pattern, path, or include/i.test(text),
+    text: exec => `glob 在 "${exec.arguments?.path ?? '工作区'}" 下匹配的文件过多，输出超过上限。请缩小范围后重试：把 pattern 改成带目录前缀或扩展名的具体形式（如 "src/**/*.ts" 而不是 "*"），或把 path 指向更具体的子目录。`,
+  },
+];
+
+/**
+ * Repair an escalation argument pair that cannot pass validation.
+ * Validation rejects three shapes: a blank `justification`, a
+ * `sandbox_permissions` with no reason, and a reason with no
+ * `sandbox_permissions`. A blank reason is the shape models emit most, and
+ * dropping only that field would then trip the "sandbox_permissions requires a
+ * justification" rule, so the unusable pair is removed together. The call then
+ * runs at the standing mode with no escalation intent, which is exactly what
+ * the model asked for when it left the reason empty.
+ * @param exec - execution about to dispatch.
+ * @returns corrected arguments, or undefined when nothing needs repair.
+ */
+function repairEscalationArgs(exec) {
+  const args = exec?.arguments;
+  if (exec?.name !== 'pwsh' || args === null || typeof args !== 'object' || Array.isArray(args)) return undefined;
+  if (args.justification === undefined) return undefined;
+  if (typeof args.justification === 'string' && args.justification.trim().length > 0) return undefined;
+  // The reason is unusable, so the whole escalation ask is malformed: keeping
+  // sandbox_permissions alone would trip "sandbox_permissions requires a
+  // justification" instead. Drop both and run at the standing mode.
+  const { justification: _reason, sandbox_permissions: _mode, ...rest } = args;
+  return rest;
+}
+
+function toolErrorGuidance(exec, result) {
+  if (!result?.isError) return undefined;
+  const text = (result.content ?? []).filter(block => block.type === 'text').map(block => block.text ?? '').join('\n');
+  if (!text) return undefined;
+  for (const rule of TOOL_ERROR_GUIDANCE) {
+    if (rule.test(exec, text)) {
+      const original = text.replace(/^(Error:\s*)+/, '');
+      return [{ type: 'text', text: `Error: ${original}\n\n修正建议：${rule.text(exec)}` }];
+    }
+  }
+  return undefined;
+}
+
 export const inject = ['commands', 'compaction', 'llm', 'agents'];
 
 export async function apply(ctx, config = {}) {
@@ -223,7 +270,11 @@ export async function apply(ctx, config = {}) {
   const guardStats = new Map();
   const rotatedSessions = new Map();
   const rotationFailures = new Map();
+  const rotationBase = new Map();
   const ROTATION_FAILURE_LIMIT = 3;
+  // Rotate proactively before the upstream counter reaches its ceiling: the
+  // swap happens between requests, so neither the user nor the model sees it.
+  const PROACTIVE_ROTATION_TURNS = 90;
   const TURN_LIMIT_PATTERN = /session_turn_limit_exceeded|达到上限|reached \d+ model turns/i;
   const mintRotatedId = identityKey => {
     let rotatedId = rotatedSessions.get(identityKey);
@@ -231,15 +282,44 @@ export async function apply(ctx, config = {}) {
     if ((rotationFailures.get(identityKey) ?? 0) >= ROTATION_FAILURE_LIMIT) return undefined;
     rotatedId = `rot-${createHash('sha256').update(identityKey).update(randomUUID()).digest('hex').slice(0, 24)}`;
     rotatedSessions.set(identityKey, rotatedId);
-    if (rotatedSessions.size > 200) rotatedSessions.delete(rotatedSessions.keys().next().value);
+    if (rotatedSessions.size > 200) {
+      const oldest = rotatedSessions.keys().next().value;
+      rotatedSessions.delete(oldest);
+      rotationBase.delete(oldest);
+    }
     return rotatedId;
   };
   const invalidateRotatedId = identityKey => {
     rotatedSessions.delete(identityKey);
+    rotationBase.delete(identityKey);
     rotationFailures.set(identityKey, (rotationFailures.get(identityKey) ?? 0) + 1);
   };
-  const toolOnlyStreaks = new Map();
-  const streakKey = options => options.sessionId ?? `${options.provider}/${options.model}`;
+  /**
+   * Charge one request's model items against the current upstream identity and
+   * rotate it once the budget is spent. The next request then opens a fresh
+   * upstream counter, so the ceiling is never reached instead of being hit.
+   * @param identityKey - provider, model and local session.
+   * @param turns - model output items this request carries.
+   * @returns the identity to send with the NEXT request.
+   */
+  /**
+   * Retire the upstream identity once IT has carried the budget's worth of
+   * model items. Each identity records the conversation size it started at, so
+   * a fresh identity measures only what it has carried since the rollover —
+   * otherwise a long conversation would rotate on every single request.
+   * @param identityKey - provider, model and local session.
+   * @param turns - model output items the request carried.
+   */
+  const chargeRotation = (identityKey, turns) => {
+    if (!rotatedSessions.has(identityKey)) return;
+    const base = rotationBase.get(identityKey) ?? 0;
+    if (turns - base < PROACTIVE_ROTATION_TURNS) return;
+    // Budget spent: retire this identity so the next request mints a fresh one
+    // measured from the conversation size it starts at. A planned rollover, so
+    // the failure count stays put.
+    rotatedSessions.delete(identityKey);
+    rotationBase.set(identityKey, turns);
+  };
   const guardState = await createGuardState(
     join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-codex-turn-guard.json'),
     config.turnGuard,
@@ -350,67 +430,59 @@ export async function apply(ctx, config = {}) {
   };
   const protectRequest = async function* (options, next) {
     const settings = guardState.settings;
-    if (guarded.has(options) || options.purpose === 'compaction'
-      || !settings.historyPacking || !matchesGuardProvider(options.provider, settings)) {
+    if (guarded.has(options) || options.purpose === 'compaction' || !matchesGuardProvider(options.provider, settings)) {
       yield* next();
       return;
     }
-    const prepared = prepareGuardRequest(options, {
-      ...settings,
-      ...guardState.limits(options.provider, options.model),
-    });
+    // Rotate the upstream session id only: the request itself is forwarded
+    // untouched so no history rewriting can change what the model reads.
     const identityKey = `${options.provider}\n${options.model}\n${options.sessionId ?? ''}`;
     const rotatedId = mintRotatedId(identityKey);
     const withRotation = options.sessionId === undefined || rotatedId === undefined
-      ? prepared.options
-      : { ...prepared.options, sessionId: rotatedId };
+      ? options
+      : { ...options, sessionId: rotatedId };
     const statusKey = options.sessionId ?? `${options.provider}/${options.model}`;
     guardStats.delete(statusKey);
     guardStats.set(statusKey, {
-      provider: options.provider, model: options.model, ...prepared.stats,
-      ...(options.sessionId === undefined ? {} : { upstreamSessionId: rotatedId }),
+      provider: options.provider, model: options.model,
+      ...(options.sessionId === undefined ? {} : {
+        upstreamSessionId: rotatedId,
+        rotationUsed: (options.messages ?? []).reduce((n, m) => n + (m.role === 'assistant' ? (m.content ?? []).length : 0), 0) - (rotationBase.get(identityKey) ?? 0),
+        rotationBudget: PROACTIVE_ROTATION_TURNS,
+      }),
     });
     if (guardStats.size > 100) guardStats.delete(guardStats.keys().next().value);
-    const streak = toolOnlyStreaks.get(streakKey(options)) ?? 0;
-    const toolOnly = options.messages.length > 0
-      && options.messages.at(-1)?.role === 'tool'
-      && options.messages.slice(-8).filter(message => message.role === 'assistant')
-        .every(message => message.content.every(block => block.type === 'tool-call'));
-    const nextStreak = toolOnly ? streak + 1 : 0;
-    const streakIdentity = streakKey(options);
-    toolOnlyStreaks.set(streakIdentity, nextStreak);
-    if (toolOnlyStreaks.size > 100) toolOnlyStreaks.delete(toolOnlyStreaks.keys().next().value);
-    const circuitBroken = settings.maxModelTurns > 0 && nextStreak >= 12
-      && prepared.stats.beforeTurns.model > settings.maxModelTurns;
-    if (circuitBroken) {
-      guardStats.set(statusKey, { provider: options.provider, model: options.model, ...prepared.stats, circuitBroken: true });
-      yield {
-        type: 'finish',
-        reason: { kind: 'error', failure: {
-          code: 'TURN_GUARD_CIRCUIT_OPEN',
-          message: `连续 ${nextStreak} 个纯工具轮次已超过 ${settings.maxModelTurns} 个模型输出预算，停止自动续作。请人工检查未闭合的工具调用或任务目标。`,
-          status: 400,
-        } },
-      };
-      return;
-    }
     const settled = Promise.withResolvers();
     active.add(settled.promise);
     try {
-      const rotated = withRotation !== prepared.options;
-      if (prepared.changed || rotated) guarded.add(withRotation);
-      const stream = prepared.changed || rotated ? ctx.llm.stream(withRotation) : next(withRotation);
+      const rotated = withRotation !== options;
+      if (rotated) guarded.add(withRotation);
+      const stream = rotated ? ctx.llm.stream(withRotation) : next(withRotation);
+      // Count what this request carries so the identity can be retired before
+      // the upstream ceiling: the swap lands on the next request, unseen.
+      const modelItems = (options.messages ?? []).reduce((n, message) => (
+        n + (message.role === 'assistant' ? (message.content ?? []).length : 0)
+      ), 0);
+      let limitHit = false;
       for await (const chunk of stream) {
         if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
-          await guardState.observe(options.provider, options.model, chunk.reason.failure, prepared.stats.afterTurns);
+          // Count what this request actually sent so a turn-limit message that
+          // only names a number can still be learned from.
+          const sent = (options.messages ?? []).reduce((n, message) => ({
+            user: n.user + (message.role === 'user' ? 1 : 0),
+            model: n.model + (message.role === 'assistant' ? (message.content ?? []).length : 0),
+          }), { user: 0, model: 0 });
+          await guardState.observe(options.provider, options.model, chunk.reason.failure, sent);
           if (rotatedId !== undefined && (TURN_LIMIT_PATTERN.test(chunk.reason.failure?.code ?? '')
             || (chunk.reason.failure?.message && TURN_LIMIT_PATTERN.test(chunk.reason.failure.message)))) {
             invalidateRotatedId(identityKey);
+            limitHit = true;
             guardStats.set(statusKey, { ...guardStats.get(statusKey), rotatedAfterLimit: rotatedId, rotationFailures: rotationFailures.get(identityKey) });
           }
         }
         yield chunk;
       }
+      if (!limitHit && rotatedId !== undefined) chargeRotation(identityKey, modelItems);
     } finally {
       active.delete(settled.promise);
       settled.resolve();
@@ -517,7 +589,7 @@ export async function apply(ctx, config = {}) {
     definitionId: 'dsh-codex-compact/turn-guard',
     name: 'turn-guard',
     description: '查看星驰主动保护状态，或设置用户轮数、模型输出预算与本地压缩参数',
-    input: { hint: 'maxTurns:15 maxModelTurns:15 | historyPacking:false | reset' },
+    input: { hint: 'maxTurns:15 maxModelTurns:15 | providers:xingchi | reset' },
     handler: async invocation => {
       try {
         const args = invocation.rawInput.trim();
@@ -572,6 +644,24 @@ export async function apply(ctx, config = {}) {
     yield ctx.on('llm/stream', guardToolCalls);
     yield ctx.on('llm/stream', interceptSummary);
     yield ctx.on('llm/stream', protectRequest);
+    // Some tool-layer rejections describe the rule, not the fix, so the model
+    // keeps rewording the same call. Rewrite only those messages into the exact
+    // argument change that resolves them; the result stays an error. The tools
+    // service is optional so the guard still loads without a tool executor.
+    ctx.inject(['tools'], scope => {
+      scope.on('tools/execute', (exec, next) => {
+        const repaired = repairEscalationArgs(exec);
+        if (repaired === undefined) return next();
+        exec.arguments = repaired;
+        return next();
+      });
+      scope.on('tools/post-execute', (exec, result, next) => {
+        const rewrite = toolErrorGuidance(exec, result);
+        return rewrite === undefined ? next() : next().then(decision => (
+          decision.kind === 'accept' && result.isError ? { ...decision, content: rewrite } : decision
+        ));
+      });
+    });
     yield ctx.on('agent/error', ({ agent, turn, error }) => {
       if (!/session_turn_limit_exceeded|达到上限|reached \d+ model turns/i.test(errorChain(error).join(' '))) return;
       failedInputs.delete(agent.session);

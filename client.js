@@ -42,11 +42,31 @@ window.__ModuleLoader__.load({
       inject: [
         'commandUi', 'uiWorkspace', 'sessions', 'workspaces', 'connection',
         'remote', 'remote.commands', 'remote.session',
-        'locale',
+        'uiConversation', 'locale',
       ],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register('codexCompact', { zh, en }), 'codex-compact: dictionaries');
         const t = ctx.locale.bind('codexCompact');
+        // DSH parks the model-retry row inside the collapsed "process" group,
+        // so a retried step looks like the model restarted from scratch. Lift
+        // it into the main turn flow so the retry reads as a continuation.
+        ctx.effect(() => {
+          const routes = ctx.uiConversation?.events?.forEvent?.('llm/retry');
+          if (!routes) return;
+          const originals = [];
+          for (const route of routes) {
+            const definition = route.definition;
+            if (definition.kind !== 'model-retry' || typeof definition.buildViewNode !== 'function') continue;
+            const build = definition.buildViewNode;
+            definition.buildViewNode = context => {
+              const node = build.call(definition, context);
+              return node && node.groupTree === 'process' ? { ...node, groupTree: 'turn' } : node;
+            };
+            originals.push([definition, build]);
+          }
+          if (!originals.length) return;
+          return () => { for (const [definition, build] of originals) definition.buildViewNode = build; };
+        }, 'codex-compact: surface model retries in the main flow');
         const notify = (sessionId, text) => {
           const actx = ctx.sessions?.scope?.(sessionId);
           const conversation = actx?.get?.('conversation');

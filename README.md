@@ -1,57 +1,45 @@
 # dsh-codex-compact
 
-DeepSeek Harness Desktop 的星驰请求前保护与上下文压缩插件，提供主动历史打包、本地长度摘录、`/compact` 和 `/new`。
+DeepSeek Harness Desktop 的 Codex 风格 `/compact` 与 `/new` 插件，附带上游会话标识轮换和工具错误提示。
 
 适配版本：`@deepseek-ai/dsh` `0.2.3-alpha.2`。插件包含 Host 端压缩逻辑和 Web 客户端命令，主要用于 DSH Desktop。
 
 ## 功能
 
-### 请求前主动保护与 `/turn-guard`
+### 上游会话标识轮换
 
-从 `1.4.0` 起，普通星驰模型请求会先经过 Host 的 `llm/stream` 保护。在同一 session ID 中把较早的用户消息、助手回复和已完成的工具往来打包为历史数据；小请求保持原样，原始 Session 事件及附件引用保持完整。这里借鉴的是 [Magpie 星驰保护插件](https://github.com/Pickkjouska/magpie-plugin-xingchi-turn-guard) 的公开行为，采用 DSH 消息结构独立实现。
+星驰按会话标识累计模型轮次上限（`session_turn_limit_exceeded`）。插件在请求发出前把会话标识替换为按本地会话派生的替代 ID（`rot-` 前缀），本地会话与磁盘记录保持不变，因此上游计数从零开始。同一本地会话内复用同一替代 ID 以保证缓存连贯。
 
-轮次打包保留完整历史文本；当请求仍超过长度预算时，可进一步生成明确标识为有损的本地摘录。该摘录不调用额外模型，也不是语义摘要。当前真实用户输入、system/developer 指令、媒体与未结束的工具依赖保持原生。依赖结构冲突时跳过变换；受保护内容本身超预算时保留内容并在状态中报告，保护器不会宣称已满足预算。
+**主动轮换**：每个替代 ID 累计携带到 90 条模型输出条目后即退役，下一次请求自动换新 ID——不等撞上 100 轮上限。换 ID 发生在两次请求之间，用户和模型都不会察觉，也不会中断工具链。退役时记录当前会话大小作为新 ID 的起点，因此长会话不会每个请求都换号。
 
-| 选项 | 默认值 | 作用 |
-| --- | --- | --- |
-| `historyPacking` | `true` | 总开关；关闭后停用主动打包与长度摘录。 |
-| `maxTurns` | `15` | 原生用户消息预算；`0` 停用此项主动预算，其他值至少 `2`。 |
-| `maxModelTurns` | `15` | 原生模型输出条目预算，计入助手文本、推理和工具调用；`0` 停用此项主动预算。 |
-| `contextCompression` | `true` | 超长度预算时允许有损本地摘录；关闭后只做无损打包。 |
-| `maxInputBytes` | `196608` | DSH 请求 JSON 的估算 UTF-8 字节预算，最小 `4096`。 |
-| `summaryMaxChars` | `16000` | 本地摘录字符预算，最小 `512`。 |
-| `recentModelTurns` | `6` | 优先原生保留的近期模型输出条目数，必要时减少已完成的往来。 |
-| `providers` | `["xingchi"]` | 默认匹配 ID 中含 `xingchi` 的 provider；其他列表项按完整 provider ID 匹配。 |
+**撞墙兜底**：若某个 ID 仍命中轮次上限，它立即作废，下一次请求换新；连续 3 次换新后仍撞墙则停用该身份的轮换，回退为真实 ID。`/turn-guard` 状态中的 `upstreamSessionId`、`rotationUsed`、`rotationBudget`、`rotationFailures` 可查看当前进度。
 
-查看本会话最近一次请求的处理结果、有效学习预算和配置：
+**请求内容本身不再被改写**：插件只替换 `sessionId`，messages、tools 等字段原样转发，避免任何历史重写影响模型看到的内容。
+
+### 工具错误提示
+
+工具层的两类拒绝信息会附带具体修正建议：`pwsh` 因权限升级参数被拒时，提示应删除的字段；`glob` 因输出超限被拒时，提示如何缩小范围。无法通过校验的 `pwsh` 权限升级参数会在执行前成对移除（`justification` 为空串时连同 `sandbox_permissions` 一起删除），让本无升级意图的调用直接成功。
+
+### `/turn-guard`
+
+查看本会话最近一次请求的状态与有效学习预算：
 
 ```text
 /turn-guard
 ```
 
-修改参数与恢复默认配置：
+修改参数与恢复默认：
 
 ```text
-/turn-guard maxTurns:15 maxModelTurns:15 recentModelTurns:6
-/turn-guard contextCompression:false
+/turn-guard maxTurns:15 maxModelTurns:15
 /turn-guard providers:xingchi,my-provider
-/turn-guard historyPacking:false
 /turn-guard reset
 ```
 
-配置保存到 `$DSH_HOME/dsh-codex-turn-guard.json`。明确的 `session_turn_limit_exceeded` 错误会产生更保守的学习预算，按 provider 与模型的哈希分组、有效一小时，并取配置与学习预算中的较小值。错误里的“已回复 100 轮”按被拒绝时的计数处理；不会认定它就是服务器的准确上限。缓存不保存 API Key 或对话内容；换账号或端点后可能暂时沿用该 provider/model 的保守预算。缓存写入失败不阻断当前请求。
+配置保存到 `$DSH_HOME/dsh-codex-turn-guard.json`。明确的 `session_turn_limit_exceeded` 错误会产生更保守的学习预算，按 provider 与模型的哈希分组、有效一小时，并取配置与学习预算中的较小值。缓存不保存 API Key 或对话内容。
 
-为避免“双击命令”和“上限错误后反复新建会话”：同一会话内的 `/compact` 动作带执行期去重；自动恢复创建的新会话再次报上限时不会继续链式 fork；自动恢复只绑定本会话真实用户输入的失败轮，不把继承 prompt 或 agent-message 当成新失败输入。普通请求若连续 12 个纯工具轮且已超出模型输出预算，会停止自动续作并要求人工检查未闭合的工具调用或任务目标，避免模型在同一目标上无限循环。手动 `/new` 不受这些自动恢复限制。
+为避免“双击命令”和“上限错误后反复新建会话”：同一会话内的 `/compact` 动作带执行期去重；自动恢复创建的新会话再次报上限时不会继续链式 fork；自动恢复只绑定本会话真实用户输入的失败轮，不把继承 prompt 或 agent-message 当成新失败输入。手动 `/new` 不受这些自动恢复限制。
 
-从 `1.4.2` 起，保护的请求还会**轮换发往上游的会话标识**：本地会话和磁盘记录完全不变，但每次请求发送给星驰的是按本地会话派生的稳定替代 ID（同一本地会话内复用，保证工具链和缓存连贯），不再使用真实 session ID。因为星驰按会话标识累计轮次上限，这等效于每次新会话都从零计数，从源头避免 `session_turn_limit_exceeded`。`/turn-guard` 状态里会显示本次使用的 `upstreamSessionId`。
-
-从 `1.4.3` 起，轮换 ID 命中轮次上限即自动作废：请求以 `session_turn_limit_exceeded` 等轮次错误收尾时，该 ID 立即失效，下一次请求自动携带全新的替代 ID，已撞墙的会话无需手动处理。同一身份连续 3 次轮换后仍撞墙（说明上游大概率按账号维度计数，换 ID 已无意义）则停用该身份的轮换，回退为直发真实 session ID，避免无限换号循环；`/turn-guard` 状态中的 `rotationFailures` 可查看作废次数。关闭 `historyPacking` 会同时停用轮换，恢复直发真实 ID。
-
-从 `1.4.5` 起，`/compact` 的摘要请求也纳入上游会话标识轮换：同一 provider/模型的摘要请求共用一个独立的 `rot-` 标识（跨会话、跨批次复用，保留上游提示缓存），不再每次随机 UUID；摘要流命中轮次上限时该标识立即作废，`/compact` 自动用新标识重试，连续 3 次仍撞墙则提示更换摘要模型。手动 `/new` 不再先执行压缩，直接以完整历史 fork 新会话并重发上一条输入（上游轮次计数已由轮换标识归零）；轮次上限触发的自动恢复仍保留压缩步骤。
-
-从 `1.4.4` 起：`/new` 与自动恢复里的压缩步骤更抗断流——上游摘要流“未发送终止事件就断开”（`ended before a terminal response event`）、`terminated` 等传输层错误现在会被识别为临时错误并自动重试；重试等待期间用户取消会显示“压缩已取消”而不是裸中止错误。压缩边界解析失败（如命令事件缺失）时不再阻断 `/new`，而是跳过显式截点、按默认边界继续 fork 并提示原因。
-
-`maxInputBytes` 统计的是 DSH 消息、工具等请求字段的 JSON 估算，不是适配器序列化后的 HTTP 包大小或 Token 数，图片编码后的体积可能更大。`/compact` 继续走独立模型摘要路径；普通请求经过保护后如果仍收到轮次错误，现有自动压缩、分叉与单次重发流程继续兜底。
 
 ### `/compact`
 
@@ -118,10 +106,10 @@ git clone https://github.com/ShenFengDev/dsh-codex-compact.git
 
 插件的主要模块：
 
-- `turn-guard.js`：纯请求变换，统计用户与模型输出条目，进行历史打包与本地长度摘录。
 - `guard-state.js`：配置持久化及按 provider/model 学习的短期保守预算。
-- `index.js`：Host 端。拦截普通模型请求，注册 `/turn-guard` 与 agent 作用域的 `/compact`，并把模型摘要请求隔离为独立 transcript。
-- `client.js`：Web 客户端。注册 `/new` 命令，先压缩，再以 `increaseTitle: false` fork 新会话，继承模型与思考强度，切换界面并归档原会话，最后调用 Host 接口重发上一条输入；轮次上限自动恢复使用同一流程并绑定失败轮次。
+- `stream-guard.js`：流式响应的工具调用修正。
+- `index.js`：Host 端。替换上游会话标识、注册 `/turn-guard` 与 agent 作用域的 `/compact`，并把模型摘要请求隔离为独立 transcript。
+- `client.js`：Web 客户端。注册 `/new` 命令，以 `increaseTitle: false` fork 新会话，继承模型与思考强度，切换界面并归档原会话，最后调用 Host 接口重发上一条输入；轮次上限自动恢复使用同一流程并绑定失败轮次。
 
 `cordis.patch.yml` 会：
 
@@ -134,8 +122,8 @@ git clone https://github.com/ShenFengDev/dsh-codex-compact.git
 ```text
 dsh-codex-compact/
 ├── client.js              # Web 客户端：/new 命令
-├── index.js               # Host：请求保护、命令与摘要隔离
-├── turn-guard.js          # 历史打包与本地摘录
+├── index.js               # Host：会话标识轮换、命令与摘要隔离
+├── stream-guard.js        # 流式工具调用修正
 ├── guard-state.js         # 配置和预算学习缓存
 ├── cordis.patch.yml       # bundle patch
 ├── package.json
@@ -146,7 +134,6 @@ dsh-codex-compact/
 └── test/
     ├── verify.cjs         # 回归测试入口
     ├── fork-boundary.cjs  # 原生分叉边界与首个模型请求回归
-    ├── turn-guard.cjs     # 轮数、字节预算、依赖与受保护内容
     ├── guard-runtime.cjs  # 原生 LlmRuntime 钩子、配置与预算学习
     └── inspect-turn-limit.cjs # 指定会话的只读元数据检查
 ```

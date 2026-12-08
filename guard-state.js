@@ -1,11 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { normalizeGuardOptions } from './turn-guard.js';
 
 const TTL = 60 * 60 * 1000;
 const lanes = new Map();
 const scopeOf = (provider, model) => createHash('sha256').update(JSON.stringify([provider, model])).digest('hex');
+
+/** Turn-budget settings that survive in the state file. */
+const DEFAULTS = Object.freeze({ maxTurns: 15, maxModelTurns: 15 });
+const LIMITS = { maxTurns: [2, 10000], maxModelTurns: [2, 10000] };
+
+export function normalizeGuardOptions(input = {}) {
+  const result = { ...DEFAULTS };
+  for (const [key, [min, max]] of Object.entries(LIMITS)) {
+    const value = input?.[key];
+    if (Number.isInteger(value) && ((value >= min && value <= max) || value === 0)) result[key] = value;
+  }
+  return result;
+}
 
 export function normalizeGuardSettings(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) value = {};

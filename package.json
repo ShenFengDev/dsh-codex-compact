@@ -1,9 +1,9 @@
 {
   "name": "dsh-codex-compact",
-  "version": "1.4.5",
+  "version": "1.5.1",
   "private": true,
   "type": "module",
-  "description": "星驰请求前轮次保护、本地历史压缩，以及 Codex 风格的 /compact 与 /new。",
+  "description": "Codex 风格的 /compact 与 /new，以及上游会话标识轮换与工具错误提示。",
   "license": "MIT",
   "engines": {
     "dsh": "^0.2.3-alpha.2"
@@ -17,7 +17,6 @@
   "files": [
     "index.js",
     "stream-guard.js",
-    "turn-guard.js",
     "guard-state.js",
     "client.js",
     "cordis.patch.yml",
@@ -40,6 +39,7 @@
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
