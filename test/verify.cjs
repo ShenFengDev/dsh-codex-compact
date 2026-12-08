@@ -73,10 +73,21 @@ async function main() {
   await verifyRecoveryRuntime(compactModule, sessionModule, llmModule);
   await require('./fork-boundary.cjs')();
   await require('./guard-runtime.cjs')();
+  await require('./auto-compact.cjs')();
   let summaries = 0;
   let captured;
   const capturedAll = [];
   class FixtureAdapter extends llmModule.LlmAdapter {
+    async resolveModel(provider, model) {
+      return {
+        provider, id: model, name: model,
+        ...(model === 'no-reasoning' ? {} : {
+          reasoning: model === 'high-only'
+            ? { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' }
+            : { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'high' },
+        }),
+      };
+    }
     async *stream(options) {
       options.signal?.throwIfAborted();
       if (options.messages.some(message => message.role === 'assistant')) throw new Error('session_turn_limit_exceeded');
@@ -261,6 +272,7 @@ async function main() {
     assert.match(result.text, /^已压缩 /);
     assert.equal(summaries, 1);
     assert.equal(captured.maxTokens, 8192);
+    assert.equal(captured.reasoningEffort, 'low', 'summary prefers low over the model default high');
     const summaryEvent = events.find(event => event.seq === result.sourceEventSeq);
     assert.equal(summaryEvent.data.maxTokens, 8192);
     assert.equal(captured.provider, 'fixture');
@@ -306,6 +318,7 @@ async function main() {
         assert.ok(batchRequests.length > 1, `expected multi-batch rolling compaction, got ${batchRequests.length}`);
         const batchPayloads = batchRequests.map(req => req.messages.at(-1).content.map(b => b.text ?? '').join(''));
         for (const req of batchRequests) {
+          assert.equal(req.reasoningEffort, 'low');
           assert.notEqual(req.sessionId, fixtureSession.id);
           assert.match(req.sessionId, /^rot-[0-9a-f]{24}$/);
           assert.equal(req.sessionId, batchRequests[0].sessionId, 'rolling batches reuse one compaction identity per provider/model');
@@ -405,6 +418,19 @@ async function main() {
     assert.equal(agent.options, originalOptions);
     assert.deepEqual(ctx.compaction.config, originalBackendConfig);
     console.log('PASS different per-run routes never leak into later native policy selection or agent options');
+
+    // Exercise the real Host waterfall so unsupported efforts would fail before dispatch.
+    for (const [model, expected] of [['chosen-model', 'low'], ['high-only', 'high'], ['no-reasoning', undefined]]) {
+      for await (const _ of ctx.llm.stream({
+        purpose: 'compaction', provider: 'fixture', model, sessionId: session.id,
+        reasoningEffort: 'high', adapterDefaults: { reasoningEffort: true },
+        signal: controller.signal,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Summarize only.' }] }],
+      })) {}
+      assert.equal(captured.model, model);
+      assert.equal(captured.reasoningEffort, expected);
+    }
+    console.log('PASS summary effort uses low, falls back for high-only/non-reasoning models, and never inherits chat effort');
 
     const aborted = new AbortController();
     const beforeCancellationSummaries = summaries;
