@@ -278,6 +278,9 @@ export async function apply(ctx, config = {}) {
   // Compact this many assistant turns into the request body, leaving headroom
   // under the upstream's 100-turn ceiling for the turns a live turn adds.
   const AUTO_COMPACT_TURNS = 90;
+  // Only this endpoint enforces the assistant-turn ceiling, so automatic
+  // compaction is scoped to it; other routes keep their history untouched.
+  const AUTO_COMPACT_HOST = 'api.xingchiapi.com';
   const TURN_LIMIT_PATTERN = /session_turn_limit_exceeded|达到上限|reached \d+ model turns/i;
   // A rotated id always opens a fresh upstream counter, so a turn-limit failure
   // retires that one id and the next request mints another; never disable
@@ -627,6 +630,33 @@ export async function apply(ctx, config = {}) {
     n + (message.role === 'assistant' ? 1 : 0)
   ), 0);
   /**
+   * Read one provider's configured endpoint from the live pi-ai adapter. The
+   * llm service publishes no baseURL on any request-time surface, so the only
+   * place to compare endpoints is the adapter's own resolved profile.
+   * @param provider - route id the request will use.
+   * @returns the configured baseURL, or undefined when unavailable.
+   */
+  const providerBaseURL = provider => {
+    if (typeof provider !== 'string') return undefined;
+    try {
+      const adapter = ctx.llm.adapters?.get?.(provider)?.adapter;
+      const profile = adapter?.current?.()?.profiles?.get?.(provider);
+      const baseURL = profile?.baseURL ?? profile?.piProvider?.baseUrl;
+      return typeof baseURL === 'string' ? baseURL : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const isAutoCompactEndpoint = provider => {
+    const baseURL = providerBaseURL(provider);
+    if (baseURL === undefined) return false;
+    try {
+      return new URL(baseURL).host.toLowerCase() === AUTO_COMPACT_HOST;
+    } catch {
+      return false;
+    }
+  };
+  /**
    * Compact one idle agent once its next request would carry more assistant
    * turns than the budget allows. Runs from the idle phase, where the native
    * maintenance transaction is legal, and never inside an active turn.
@@ -642,6 +672,9 @@ export async function apply(ctx, config = {}) {
     const seen = guardStats.get(agent.session.id) ?? {};
     const provider = header?.provider ?? agent.options?.provider ?? seen.provider;
     if (!matchesGuardProvider(provider, settings)) return undefined;
+    // The turn ceiling is specific to this endpoint; every other provider has
+    // its own limits, so compacting for them would spend tokens for nothing.
+    if (!isAutoCompactEndpoint(provider)) return undefined;
     if (countModelTurns(agent.session.deriveMessages()) < AUTO_COMPACT_TURNS) return undefined;
     autoCompactPending.add(agent);
     try {
