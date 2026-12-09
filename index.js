@@ -215,9 +215,41 @@ function diagnostic(error) {
   return errorChain(error).join(' → ').replace(/gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+/g, '[redacted]').slice(0, 1200);
 }
 
-function isTransientUpstream(error) {
-  const text = errorChain(error).join(' ').toLowerCase();
-  return /upstream[_\s-]?error|upstream service temporarily unavailable|temporarily unavailable|service unavailable|rate[_\s-]?limit|too many requests|\b429\b|\b502\b|\b503\b|\b504\b|network error|econnreset|etimedout|fetch failed|stream[_\s-]*idle[_\s-]*timeout|idle[_\s-]*timeout|pi-ai[^\n]*timeout|stream[^\n]*timeout|ended before a terminal response event|stream ended before|terminated/i.test(text);
+// Failures worth retrying: the request never produced an answer and the same
+// call usually succeeds on a later attempt. This covers the provider's own
+// transient statuses, transport-level disconnects, and the gateway wrappers
+// that report a failed upstream call without an HTTP status of its own.
+const TRANSIENT_UPSTREAM_PATTERN = new RegExp([
+  'upstream[_\\s-]?error',
+  'temporarily unavailable',
+  'service unavailable',
+  'rate[_\\s-]?limit',
+  'too many requests',
+  '\\b429\\b', '\\b502\\b', '\\b503\\b', '\\b504\\b',
+  'network error',
+  'econnreset', 'etimedout',
+  'fetch failed',
+  'stream[_\\s-]*idle[_\\s-]*timeout',
+  'idle[_\\s-]*timeout',
+  'pi-ai[^\\n]*timeout',
+  'stream[^\\n]*timeout',
+  'ended before a terminal response event',
+  'stream ended before',
+  'terminated',
+  // A gateway or proxy around the provider reporting that its own outbound
+  // call failed. No status code accompanies it, so match the wording. Kept
+  // narrow: "request failed" alone would swallow unrelated application errors.
+  'do[_\\s-]?request[_\\s-]?failed',
+  'upstream (?:error|request)[^\\n]*failed',
+  // HTTP/2 streams are reset mid-flight by proxies and load balancers; the
+  // request body is fine and a fresh stream normally succeeds.
+  'http/?2 stream',
+  'rst_stream',
+  'goaway',
+].join('|'), 'i');
+
+export function isTransientUpstream(error) {
+  return TRANSIENT_UPSTREAM_PATTERN.test(errorChain(error).join(' '));
 }
 
 export const retry = {
