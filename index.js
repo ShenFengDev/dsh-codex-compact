@@ -842,6 +842,27 @@ export async function apply(ctx, config = {}) {
     });
   });
   const recoveryDeliveries = new WeakMap();
+  /**
+   * Find the newest user message that still carries real content.
+   *
+   * A recovery resend deliberately delivers an empty `retry` message so the
+   * inherited prompt is not appended twice. That message can never be resent
+   * on its own, so the search skips it and keeps walking back to the input it
+   * stands for. Requiring `source.kind === 'user'` here instead was what broke
+   * the chain: once a child session failed again, the only candidate was the
+   * retry marker and recovery reported that no input existed.
+   * @param session - session to scan, newest event first.
+   * @returns the resendable input, or undefined when the session has none.
+   */
+  const findResendableInput = session => {
+    for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+      const event = session.eventAt(seq);
+      if (event?.type !== 'user/message' || event.surfaceOp !== 'append') continue;
+      if (!Array.isArray(event.data.content) || event.data.content.length === 0) continue;
+      return { messageSeq: seq, messageId: event.data.id };
+    }
+    return undefined;
+  };
   // Persist the compression model on the Host so it survives browsers and devices.
   ctx.inject(['connection', 'webServer'], scope => {
     scope.connection.rpc.handle('/codex-compact', async (method, payload, signal, peer) => {
@@ -856,15 +877,13 @@ export async function apply(ctx, config = {}) {
           if (!agent) throw new Error('Recovery source session is not active');
           let input = failedInputs.get(agent.session);
           if (payload.trigger === 'manual') {
-            input = undefined;
-            for (let seq = agent.session.seq - 1; seq >= 0; seq -= 1) {
-              const event = agent.session.eventAt(seq);
-              if (event?.type === 'user/message' && event.surfaceOp === 'append'
-                && event.data.source.kind === 'user' && event.data.content.length > 0) {
-                input = { messageSeq: seq, messageId: event.data.id, repeat: true };
-                break;
-              }
-            }
+            input = findResendableInput(agent.session);
+            if (input) input.repeat = true;
+          } else if (!input) {
+            // The failed turn may have been driven by an inherited or retried
+            // input that never qualified for `failedInputs`. Falling back keeps
+            // a recovery chain alive past its first hop.
+            input = findResendableInput(agent.session);
           }
           if (!input) throw new Error('No user input was found to resend');
           await agent.whenIdle();
@@ -900,9 +919,18 @@ export async function apply(ctx, config = {}) {
           const agent = ctx.agents.get(payload.sessionId);
           if (!agent) throw new Error('Recovery target session is not active');
           const event = agent.session.eventAt(payload.messageSeq);
-          if (payload.messageSeq >= agent.session.inheritedEventCount
-            || event?.type !== 'user/message' || event.data.id !== payload.messageId
-            || event.data.source.kind !== 'user') throw new Error('Recovery input was not inherited by this session');
+          // An inherited input sits below the fork boundary; a retry marker was
+          // appended by this session and sits above it. Both are legal resend
+          // sources, so the boundary check applies only to `user` sources.
+          // Keeping it for `user` stops an arbitrary later message from being
+          // replayed as a recovered input; `retry` markers are only ever
+          // produced by this plugin's own resend path.
+          const kind = event?.data?.source?.kind;
+          const resendable = event?.type === 'user/message'
+            && event.data.id === payload.messageId
+            && (kind === 'retry'
+              || (kind === 'user' && payload.messageSeq < agent.session.inheritedEventCount));
+          if (!resendable) throw new Error('Recovery input was not inherited by this session');
           let delivered = recoveryDeliveries.get(agent.session);
           if (!delivered) {
             delivered = new Set();

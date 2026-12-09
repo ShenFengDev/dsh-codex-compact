@@ -75,6 +75,7 @@ async function main() {
   await require('./guard-runtime.cjs')();
   await require('./auto-compact.cjs')();
   await require('./recovery-quality.cjs')();
+  await require('./recovery-chain.cjs')();
   await require('./transient.cjs')();
   let summaries = 0;
   let captured;
