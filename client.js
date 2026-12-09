@@ -10,6 +10,7 @@ window.__ModuleLoader__.load({
       'command.new.modelFailed': '新会话已开启，但继承模型或思考强度失败：',
       'command.new.pinFailed': '新会话已开启，但继承置顶状态失败：',
       'auto.compactFailed': '历史压缩失败，仍将新建会话：',
+      'auto.compactInsufficient': '压缩后历史仍超过轮次预算，新会话可能再次触顶：',
       'auto.prepareFailed': '读取待重发输入失败，原会话已保留：',
       'auto.resendFailed': '新会话已开启，但重发失败，原输入仍保留在旧会话：',
     };
@@ -22,6 +23,7 @@ window.__ModuleLoader__.load({
       'command.new.modelFailed': 'Switched to the new session, but failed to inherit model or reasoning effort: ',
       'command.new.pinFailed': 'Switched to the new session, but failed to inherit pin state: ',
       'auto.compactFailed': 'History compaction failed; a new session will still be created: ',
+      'auto.compactInsufficient': 'Compacted history still exceeds the turn budget; the new session may hit the limit again: ',
       'auto.prepareFailed': 'Could not read the input to resend; the original session is preserved: ',
       'auto.resendFailed': 'Opened the new session, but resend failed; the original input remains in the old session: ',
     };
@@ -130,8 +132,17 @@ window.__ModuleLoader__.load({
                 sessionId: sourceId,
                 ...(compactCommandId === undefined ? {} : { commandId: compactCommandId }),
               });
-              if (boundary.ok) forkBoundary = boundary.value.atSeq;
-              else notify(sourceId, t('auto.compactFailed') + boundary.error.message);
+              if (boundary.ok) {
+                forkBoundary = boundary.value.atSeq;
+                // Compaction reported success but left more assistant turns than
+                // the ceiling allows, so the child would hit the same limit.
+                // Tell the user now instead of forking into the same wall.
+                const carried = boundary.value.carriedModelTurns;
+                const budget = boundary.value.budget;
+                if (Number.isSafeInteger(carried) && Number.isSafeInteger(budget) && carried >= budget) {
+                  notify(sourceId, t('auto.compactInsufficient') + `${carried}/${budget}`);
+                }
+              } else notify(sourceId, t('auto.compactFailed') + boundary.error.message);
             }
             const wasPinned = ctx.workspaces?.list?.getSnapshot?.()?.pinnedSessionIds?.includes(sourceId) ?? false;
             const sourceModel = readModelSelection(sourceId);

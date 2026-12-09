@@ -74,6 +74,7 @@ async function main() {
   await require('./fork-boundary.cjs')();
   await require('./guard-runtime.cjs')();
   await require('./auto-compact.cjs')();
+  await require('./recovery-quality.cjs')();
   let summaries = 0;
   let captured;
   const capturedAll = [];
@@ -691,8 +692,16 @@ async function verifyRecoveryRuntime(plugin, sessionModule, llm) {
   assert.equal((await call('recovery-boundary', boundaryRequest)).ok, false);
   const done = source.append('command/done', { commandId: boundaryRequest.commandId, kind: 'success' });
   source.append('user/message', user([{ type: 'text', text: 'Later input is outside the completed command boundary' }]), placement);
-  assert.deepEqual(await call('recovery-boundary', boundaryRequest), { ok: true, value: { atSeq: done.seq } });
-  assert.deepEqual(await call('recovery-boundary', { sessionId: source.id }), { ok: true, value: { atSeq: source.seq - 1 } });
+  const boundaryResult = await call('recovery-boundary', boundaryRequest);
+  assert.equal(boundaryResult.ok, true);
+  assert.equal(boundaryResult.value.atSeq, done.seq);
+  // The boundary also reports what the fork will carry, so the client can warn
+  // when compaction left more turns than the ceiling allows.
+  assert.equal(boundaryResult.value.budget, 90);
+  assert.equal(typeof boundaryResult.value.carriedModelTurns, 'number');
+  const bareBoundary = await call('recovery-boundary', { sessionId: source.id });
+  assert.equal(bareBoundary.ok, true);
+  assert.equal(bareBoundary.value.atSeq, source.seq - 1);
   assert.equal((await call('recovery-boundary', boundaryRequest, { kind: 'viewer' })).ok, false);
   assert.equal((await call('recovery-boundary', { ...boundaryRequest, commandId: 'unknown-command' })).ok, false);
   assert.equal((await call('recovery-boundary', { ...boundaryRequest, commandId: 3 })).ok, false);

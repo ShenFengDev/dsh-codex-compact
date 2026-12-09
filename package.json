@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-compact",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": true,
   "type": "module",
   "description": "Codex 风格的 /compact 与 /new，以及上游会话标识轮换与工具错误提示。",
@@ -45,5 +45,6 @@
     }
   }
 }
+
 
 

@@ -258,10 +258,17 @@ module.exports = async function verifyForkBoundary() {
     assert.ok(requests.find(request => request.sessionId === ordinaryId).messages.filter(message => message.role === 'assistant').length >= 100);
 
     const boundary = await call('recovery-boundary', { sessionId: source.id, commandId: compact.commandId });
-    assert.deepEqual(boundary, { ok: true, value: { atSeq: done.seq } });
+    assert.equal(boundary.ok, true);
+    assert.equal(boundary.value.atSeq, done.seq);
+    // After a real compaction the recovery must report a turn count the child
+    // can actually run under, otherwise it would fork straight into the limit.
+    assert.ok(boundary.value.carriedModelTurns < boundary.value.budget,
+      `recovery carries ${boundary.value.carriedModelTurns} turns against a ${boundary.value.budget} budget`);
+    const bareBoundary = await call('recovery-boundary', { sessionId: source.id });
+    assert.equal(bareBoundary.ok, true);
+    assert.equal(bareBoundary.value.atSeq, source.seq - 1);
     assert.equal((await call('recovery-boundary', { sessionId: source.id, commandId: compact.commandId }, 'viewer')).ok, false);
     assert.equal((await call('recovery-boundary', { sessionId: source.id, commandId: 'not-a-real-command' })).ok, false);
-    assert.deepEqual(await call('recovery-boundary', { sessionId: source.id }), { ok: true, value: { atSeq: source.seq - 1 } });
     const forkExplicit = async () => {
       const result = await controller.fork({ sessionId: source.id, atSeq: boundary.value.atSeq });
       const agent = ctx.agents.get(result.sessionId);
