@@ -475,13 +475,6 @@ export async function apply(ctx, config = {}) {
       let limitHit = false;
       for await (const chunk of stream) {
         if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
-          // Count what this request actually sent so a turn-limit message that
-          // only names a number can still be learned from.
-          const sent = (options.messages ?? []).reduce((n, message) => ({
-            user: n.user + (message.role === 'user' ? 1 : 0),
-            model: n.model + (message.role === 'assistant' ? (message.content ?? []).length : 0),
-          }), { user: 0, model: 0 });
-          await guardState.observe(options.provider, options.model, chunk.reason.failure, sent);
           if (rotatedId !== undefined && (TURN_LIMIT_PATTERN.test(chunk.reason.failure?.code ?? '')
             || (chunk.reason.failure?.message && TURN_LIMIT_PATTERN.test(chunk.reason.failure.message)))) {
             invalidateRotatedId(identityKey);
@@ -591,14 +584,12 @@ export async function apply(ctx, config = {}) {
   const guardStatus = sessionId => ({
     settings: guardState.settings,
     lastRequest: guardStats.get(sessionId) ?? null,
-    learned: guardStats.has(sessionId)
-      ? guardState.limits(guardStats.get(sessionId).provider, guardStats.get(sessionId).model) : {},
   });
   const guardDefinition = {
     definitionId: 'dsh-codex-compact/turn-guard',
     name: 'turn-guard',
-    description: '查看星驰主动保护状态，或设置用户轮数、模型输出预算与本地压缩参数',
-    input: { hint: 'maxTurns:15 maxModelTurns:15 | providers:xingchi | reset' },
+    description: '查看或设置自动压缩与上游标识轮换生效的 provider 列表',
+    input: { hint: 'providers:xingchi | reset' },
     handler: async invocation => {
       try {
         const args = invocation.rawInput.trim();

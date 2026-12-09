@@ -26,21 +26,20 @@ DeepSeek Harness Desktop 的 Codex 风格 `/compact` 与 `/new` 插件，附带�
 
 ### `/turn-guard`
 
-查看本会话最近一次请求的状态与有效学习预算：
+查看本会话最近一次请求的状态：
 
 ```text
 /turn-guard
 ```
 
-修改参数与恢复默认：
+修改生效的 provider 列表与恢复默认：
 
 ```text
-/turn-guard maxTurns:15 maxModelTurns:15
 /turn-guard providers:xingchi,my-provider
 /turn-guard reset
 ```
 
-配置保存到 `$DSH_HOME/dsh-codex-turn-guard.json`。明确的 `session_turn_limit_exceeded` 错误会产生更保守的学习预算，按 provider 与模型的哈希分组、有效一小时，并取配置与学习预算中的较小值。缓存不保存 API Key 或对话内容。
+配置保存到 `$DSH_HOME/dsh-codex-turn-guard.json`，只包含 `providers`。自动压缩与上游标识轮换都按这份列表判断是否生效；列表外 provider 的请求原样转发，历史也不会被自动压缩。早期版本写入的学习型预算（`maxTurns`、`maxModelTurns`）已随本地历史打包逻辑一起移除，再设置会直接报错，配置文档在下次写入时会被改写成只含 `providers` 的新格式。
 
 为避免“双击命令”和“上限错误后反复新建会话”：同一会话内的 `/compact` 动作带执行期去重；自动恢复创建的新会话再次报上限时不会继续链式 fork；自动恢复只绑定本会话真实用户输入的失败轮，不把继承 prompt 或 agent-message 当成新失败输入。手动 `/new` 不受这些自动恢复限制。
 

@@ -9,7 +9,7 @@ module.exports = async function verifyGuardRuntime() {
   const root = path.resolve(__dirname, '..');
   const loadLocal = name => import(pathToFileURL(path.join(root, name)).href);
   const load = name => import(pathToFileURL(require.resolve(name, { paths: [process.env.DSH_INSTALL_DIR] })).href);
-  const [{ createGuardState, turnFeedback }, plugin, { Context }, sessions, llm, commands, agents, scope, basic, meter, projections] = await Promise.all([
+  const [{ createGuardState }, plugin, { Context }, sessions, llm, commands, agents, scope, basic, meter, projections] = await Promise.all([
     loadLocal('guard-state.js'), loadLocal('index.js'),
     load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-session'), load('@deepseek-ai/dsh-llm'),
     load('@deepseek-ai/dsh-commands'), load('@deepseek-ai/dsh-agent'), load('@deepseek-ai/dsh-scope'),
@@ -40,28 +40,25 @@ module.exports = async function verifyGuardRuntime() {
     }
   }
   try {
-    assert.deepEqual(turnFeedback({ code: 'session_turn_limit_exceeded', max_model_turns: 100 }, { user: 1, model: 20 }), { metric: 'model', limit: 95 });
-    assert.deepEqual(turnFeedback('session_turn_limit_exceeded: 当前会话模型已回复 100 轮', { user: 1, model: 20 }), { metric: 'model', limit: 10 });
-    assert.equal(turnFeedback('some unrelated 400: reached 100 model turns', { user: 1, model: 20 }), null);
-    assert.equal(turnFeedback('session_turn_limit_exceeded: reached 100 model turns', { user: 1, model: 0 }), null);
-    assert.deepEqual(turnFeedback({ error: { code: 'session_turn_limit_exceeded', max_turns: 8 } }, { user: 9, model: 20 }), { metric: 'user', limit: 8 });
+    // Settings keep only the provider list; learned budget entries from the
+    // retired history packer must not survive in the document.
     const file = path.join(directory, 'state-unit.json');
-    let now = Date.now();
-    const first = await createGuardState(file, {}, () => now);
-    const second = await createGuardState(file, {}, () => now);
-    await Promise.all([
-      first.observe('xingchi-fixture', 'model-A', { code: 'session_turn_limit_exceeded', max_model_turns: 15 }, { model: 15 }),
-      second.observe('xingchi-fixture', 'model-B', { code: 'session_turn_limit_exceeded', max_model_turns: 10 }, { model: 10 }),
-    ]);
-    const restored = await createGuardState(file, {}, () => now);
-    assert.equal(restored.limits('xingchi-fixture', 'model-A').learnedMaxModelTurns, 10);
-    assert.equal(restored.limits('xingchi-fixture', 'model-B').learnedMaxModelTurns, 5);
-    await restored.observe('xingchi-fixture', 'model-A', { code: 'session_turn_limit_exceeded', max_model_turns: 100 }, { model: 100 });
-    assert.equal(restored.limits('xingchi-fixture', 'model-A').learnedMaxModelTurns, 10);
-    now += 60 * 60 * 1000 + 1;
-    assert.deepEqual(restored.limits('xingchi-fixture', 'model-A'), {});
-    assert.doesNotMatch(await fs.readFile(file, 'utf8'), /model-A|model-B|xingchi-fixture/);
-    console.log('PASS turn feedback learns conservative budgets with hashed scopes, expiry and monotonic limits');
+    await fs.writeFile(file, JSON.stringify({
+      version: 1,
+      settings: { maxTurns: 15, maxModelTurns: 15, providers: ['xingchi-fixture'] },
+      entries: [{ scope: 'a'.repeat(64), metric: 'model', limit: 10, observedAt: Date.now() }],
+    }), 'utf8');
+    const restored = await createGuardState(file, {});
+    assert.deepEqual(restored.settings, { providers: ['xingchi-fixture'] });
+    assert.deepEqual((await createGuardState(
+      path.join(directory, 'absent.json'), {},
+    )).settings, { providers: ['xingchi'] });
+    await restored.configure({ providers: ['xingchi', 'xingchi', 'other'], maxTurns: 99 });
+    assert.deepEqual(restored.settings, { providers: ['xingchi', 'other'] });
+    const written = await fs.readFile(file, 'utf8');
+    assert.doesNotMatch(written, /maxTurns|maxModelTurns|entries|scope/, 'the rewritten document drops retired fields');
+    assert.match(written, /"providers"/);
+    console.log('PASS guard settings keep only the provider list and drop retired learned-budget fields');
 
     await ctx.plugin(sessions.SessionStore);
     await ctx.plugin(projections.SessionProjectionRegistry);
@@ -79,12 +76,13 @@ module.exports = async function verifyGuardRuntime() {
     agent.ctx = scope.createScope(ctx, agent).ctx;
     await ctx.agents.register(agent);
     const descriptor = ctx.commands.list(agent).find(command => command.name === 'turn-guard');
-    assert.match(descriptor.input.hint, /maxTurns:15/);
+    assert.match(descriptor.input.hint, /providers:xingchi/);
     const call = (method, payload, kind = 'owner') => rpc(method, payload, signal, { principal: { kind } });
     assert.equal((await call('get-guard', {}, 'viewer')).ok, false);
+    // Retired budget options are rejected instead of silently accepted.
     assert.equal((await call('set-guard', { maxTurns: 1 })).ok, false);
     assert.equal((await call('set-guard', { madeUpOption: 4 })).ok, false);
-    assert.equal((await call('set-guard', { maxTurns: 15, maxModelTurns: 15 })).ok, true);
+    assert.equal((await call('set-guard', { providers: ['xingchi-fixture'] })).ok, true);
     const user = text => llm.createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } });
     for (let index = 0; index < 30; index += 1) {
       session.append('user/message', user(`USER-${index}`), { surfaceOp: 'append' });
@@ -114,6 +112,7 @@ module.exports = async function verifyGuardRuntime() {
     assert.equal(sent[1].sessionId, firstRotatedId);
     assert.equal((await ctx.commands.execute(agent, '/turn-guard', [], signal)).result.kind, 'success');
     assert.equal((await ctx.commands.execute(agent, '/turn-guard maxModelTurns:1', [], signal)).result.kind, 'error');
+    assert.equal((await ctx.commands.execute(agent, '/turn-guard providers:xingchi-fixture', [], signal)).result.kind, 'success');
     for await (const _ of ctx.llm.stream({ ...options, provider: 'other-fixture' })) {}
     assert.equal(sent.at(-1).sessionId, session.id, 'unmatched providers keep the real session id');
     rejectTurnLimit = true;
@@ -125,9 +124,6 @@ module.exports = async function verifyGuardRuntime() {
     for await (const _ of ctx.llm.stream(options)) {}
     assert.notEqual(sent.at(-1).sessionId, failedId, 'the next request uses a fresh rotated id');
     assert.match(sent.at(-1).sessionId, /^rot-[0-9a-f]{24}$/);
-    const learned = (await call('get-guard', { sessionId: session.id })).value.learned.learnedMaxModelTurns;
-    // min(rejected 100, sent 31) / 2 = 15: conservative, derived from what we sent.
-    assert.equal(learned, 15);
     // A rotated id must never be permanently disabled: repeated turn-limit
     // failures each retire one id, and the next request always mints another.
     rejectTurnLimit = true;
@@ -144,7 +140,7 @@ module.exports = async function verifyGuardRuntime() {
     const cache = await fs.readFile(path.join(directory, 'dsh-codex-turn-guard.json'), 'utf8');
     assert.doesNotMatch(cache, /CURRENT-REQUEST|ASSISTANT-|USER-/);
     assert.equal((await ctx.commands.execute(agent, '/turn-guard reset', [], signal)).result.kind, 'success');
-    assert.equal((await call('get-guard', {})).value.settings.maxTurns, 15);
+    assert.deepEqual((await call('get-guard', {})).value.settings, { providers: ['xingchi'] });
     console.log('PASS installed LlmRuntime rotates the upstream id, forwards messages untouched and exposes settings');
   } finally {
     await ctx.fiber.dispose();
