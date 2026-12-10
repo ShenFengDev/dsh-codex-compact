@@ -136,21 +136,31 @@ git clone https://github.com/ShenFengDev/dsh-codex-compact.git
 
 ```text
 dsh-codex-compact/
-├── client.js              # Web 客户端：/new 命令
-├── index.js               # Host：会话标识轮换、命令与摘要隔离
+├── client.js              # Web 客户端：/new 命令与恢复编排
+├── index.js               # Host：会话标识轮换、压缩、命令与 RPC
 ├── stream-guard.js        # 流式工具调用修正
-├── guard-state.js         # 配置和预算学习缓存
+├── guard-state.js         # provider 名单配置持久化
 ├── cordis.patch.yml       # bundle patch
 ├── package.json
+├── CHANGELOG.md           # 逐版本变更记录
 ├── locale/
 │   ├── zh.json
 │   └── en.json
 ├── icon.svg
 └── test/
-    ├── verify.cjs         # 回归测试入口
-    ├── fork-boundary.cjs  # 原生分叉边界与首个模型请求回归
-    ├── guard-runtime.cjs  # 原生 LlmRuntime 钩子、配置与预算学习
-    └── inspect-turn-limit.cjs # 指定会话的只读元数据检查
+    ├── verify.cjs              # 回归测试入口
+    ├── auto-compact.cjs        # 空闲自动压缩与端点范围
+    ├── provider-gate.cjs       # 只按当前选中的 provider 触发
+    ├── compaction-stall.cjs    # 卡死上游的取消与失败退避
+    ├── keepalive.cjs           # 压缩保活、取消与状态
+    ├── summary-size.cjs        # 摘要必须小于被替换内容
+    ├── recovery-quality.cjs    # 交接四节与恢复边界预算
+    ├── recovery-chain.cjs      # 连续恢复不只走一跳
+    ├── transient.cjs           # 瞬时错误的分类与重试
+    ├── stream-guard.cjs        # 工具调用流修正
+    ├── fork-boundary.cjs       # 原生分叉边界与首个模型请求回归
+    ├── guard-runtime.cjs       # 原生 LlmRuntime 钩子与配置
+    └── inspect-turn-limit.cjs  # 指定会话的只读元数据检查
 ```
 
 ## 验证
@@ -162,7 +172,13 @@ $env:ELECTRON_RUN_AS_NODE = '1'
 & "<DeepSeek Harness.exe>" "<path-to-dsh-codex-compact>\test\verify.cjs"
 ```
 
-测试覆盖 patch、manifest、locale、客户端 `/new` 契约、轮次上限恢复与失败轮次绑定、切换后单次重发、按失败输入去重及旧会话恢复后的新输入、压缩失败后续接、原文及图片/文件附件完整保留、命令注册、参数校验、忙会话保护、原生压缩事务、压缩中后台消息导致默认分叉漏摘要的复现、明确截点分叉后的首次离线模型请求、系统消息与尾部消息保留、取消行为、agent 挂载与卸载清理，以及卸载时等待进行中的摘要请求完成。
+测试覆盖 patch、manifest、locale、客户端 `/new` 契约、轮次上限恢复与失败轮次绑定、切换后单次重发、按失败输入去重及旧会话恢复后的新输入、压缩失败后续接、原文及图片/文件附件完整保留、命令注册、参数校验、忙会话保护、原生压缩事务、压缩中后台消息导致默认分叉漏摘要的复现、明确截点分叉后的首次离线模型请求、系统消息与尾部消息保留、取消行为、agent 挂载与卸载清理、卸载时等待进行中的摘要请求完成、空闲自动压缩的触发范围（含「选择器切走后旧请求头不得触发」的死锁回归）、卡死上游的取消与失败退避、交接四节的轮数门槛、以及更新日志与版本号一致。
+
+## 更新日志
+
+每个版本的变更写在 [CHANGELOG.md](CHANGELOG.md)，按版本倒序、逐条说明新增与修复，并标注对应提交。
+
+**规则**：改 `package.json` 的 `version` 就必须在 `CHANGELOG.md` 顶部补一节同名条目（`## x.y.z — YYYY-MM-DD`）。测试会断言最新条目与 `version` 相同、版本唯一且从新到旧排列，漏写直接失败。
 
 ## 常见问题
 

@@ -39,6 +39,21 @@ async function main() {
     assert.ok(manifest.files.includes(module), `missing distributed module ${module}`);
     assert.ok(fs.existsSync(path.join(root, module)));
   }
+  // Every release has to be written down. Bumping package.json without adding
+  // the matching changelog section fails here instead of shipping silently.
+  assert.ok(manifest.files.includes('CHANGELOG.md'), 'CHANGELOG.md must ship with the package');
+  const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
+  const releases = [...changelog.matchAll(/^## (\d+\.\d+\.\d+) — (\d{4}-\d{2}-\d{2})$/gm)].map(match => match[1]);
+  assert.ok(releases.length > 1, 'the changelog records every release');
+  assert.equal(releases[0], manifest.version, 'the newest changelog entry must match the package version');
+  assert.equal(new Set(releases).size, releases.length, 'each version appears once in the changelog');
+  for (let index = 1; index < releases.length; index += 1) {
+    const [major, minor, patch] = releases[index - 1].split('.').map(Number);
+    const [olderMajor, olderMinor, olderPatch] = releases[index].split('.').map(Number);
+    const descending = major > olderMajor
+      || (major === olderMajor && (minor > olderMinor || (minor === olderMinor && patch > olderPatch)));
+    assert.ok(descending, `changelog must run newest first: ${releases[index - 1]} before ${releases[index]}`);
+  }
   assert.equal(manifest.dsh.client.platform, 'web');
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-commands'));
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-workspace'));
