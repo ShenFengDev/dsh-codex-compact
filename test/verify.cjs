@@ -76,6 +76,8 @@ async function main() {
   await require('./auto-compact.cjs')();
   await require('./recovery-quality.cjs')();
   await require('./recovery-chain.cjs')();
+  await require('./keepalive.cjs')();
+  await require('./summary-size.cjs')();
   await require('./transient.cjs')();
   let summaries = 0;
   let captured;
@@ -462,12 +464,17 @@ async function main() {
       const originalNodes = [...cancelledSession.surface.nodes];
       const originalMessages = cancelledSession.deriveMessages();
       const beforeCancellation = summaries;
-      beforeSummary = async () => { cancelling.abort(cancellationReason); };
-      await assert.rejects(ctx.commands.execute(cancelledAgent, '/compact provider:fixture-picked model:cancelled-model', [], cancelling.signal), error => error === cancellationReason);
+      // Cancellation is an explicit host request now, not the caller's signal:
+      // a browser that loses its socket must not kill the transaction, so the
+      // only way to stop one mid-flight is the cancel endpoint.
+      beforeSummary = async () => {
+        await ctx.connection.rpc.call('/codex-compact', 'cancel-compaction', { sessionId: cancelledSession.id }, undefined);
+      };
+      await ctx.commands.execute(cancelledAgent, '/compact provider:fixture-picked model:cancelled-model', [], cancelling.signal);
       await cancellationSettled;
-      assert.equal(summaries, beforeCancellation);
-      assert.deepEqual(cancelledSession.surface.nodes, originalNodes);
-      assert.deepEqual(cancelledSession.deriveMessages(), originalMessages);
+      assert.equal(summaries, beforeCancellation, 'a cancelled compaction produces no summary');
+      assert.deepEqual(cancelledSession.surface.nodes, originalNodes, 'a cancelled compaction replaces no nodes');
+      assert.deepEqual(cancelledSession.deriveMessages(), originalMessages, 'a cancelled compaction keeps every message');
       const cancelledEvents = cancelledSession.snapshotEvents();
       assert.equal(cancelledEvents.filter(event => event.type === 'compaction/start').length, 1);
       assert.equal(cancelledEvents.filter(event => event.type === 'compaction/end').length, 1);
