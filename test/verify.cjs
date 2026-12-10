@@ -74,6 +74,7 @@ async function main() {
   await require('./fork-boundary.cjs')();
   await require('./guard-runtime.cjs')();
   await require('./auto-compact.cjs')();
+  await require('./provider-gate.cjs')();
   await require('./recovery-quality.cjs')();
   await require('./recovery-chain.cjs')();
   await require('./keepalive.cjs')();

@@ -845,6 +845,24 @@ export async function apply(ctx, config = {}) {
     n + (message.role === 'assistant' ? 1 : 0)
   ), 0);
   /**
+   * The provider the session is currently pointing at. The Agent's model
+   * projection answers this, including a selection the user made in the GUI but
+   * has not yet sent a request for; only a session without that projection
+   * falls back to the recorded request header and the creation-time options.
+   * @param agent - agent whose live route decides the automatic compaction.
+   * @returns the selected provider id, when one is known.
+   */
+  const selectedProvider = agent => {
+    try {
+      const selection = agent.model?.current?.();
+      if (typeof selection?.provider === 'string' && selection.provider) return selection.provider;
+    } catch {
+      // A session whose selection projection is unavailable falls through to
+      // the recorded route rather than blocking automatic compaction forever.
+    }
+    return agent.session.requestHeader()?.config?.provider ?? agent.options?.provider;
+  };
+  /**
    * Read one provider's configured endpoint from the live pi-ai adapter. The
    * llm service publishes no baseURL on any request-time surface, so the only
    * place to compare endpoints is the adapter's own resolved profile.
@@ -880,12 +898,11 @@ export async function apply(ctx, config = {}) {
   const autoCompactIdle = async agent => {
     const settings = guardState.settings;
     if (agent.status !== 'idle' || autoCompactPending.has(agent)) return undefined;
-    // The route the session will actually use. requestHeader() is absent before
-    // the first request, so fall back to the agent options and finally to what
-    // the last intercepted request reported for this session.
-    const header = agent.session.requestHeader()?.config;
-    const seen = guardStats.get(agent.session.id) ?? {};
-    const provider = header?.provider ?? agent.options?.provider ?? seen.provider;
+    // The route the user currently has selected, not the route the last request
+    // used. requestHeader() only advances once a request goes out, so after a
+    // GUI switch it still names the previous provider for an arbitrarily long
+    // time; the Agent's model projection carries the pending selection instead.
+    const provider = selectedProvider(agent);
     if (!matchesGuardProvider(provider, settings)) return undefined;
     // The turn ceiling is specific to this endpoint; every other provider has
     // its own limits, so compacting for them would spend tokens for nothing.
