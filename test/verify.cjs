@@ -77,6 +77,7 @@ async function main() {
   await require('./recovery-quality.cjs')();
   await require('./recovery-chain.cjs')();
   await require('./keepalive.cjs')();
+  await require('./compaction-stall.cjs')();
   await require('./summary-size.cjs')();
   await require('./transient.cjs')();
   let summaries = 0;

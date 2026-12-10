@@ -578,13 +578,71 @@ export async function apply(ctx, config = {}) {
   // through the explicit cancel endpoint. Aborting it rolls the whole native
   // transaction back, which is what "cancel" has to mean here: history unchanged.
   const runningCompactions = new Map();
+  // An unattended compaction must not hold the slot forever: a stalled upstream
+  // stream can swallow the cancel signal, so a watchdog aborts it regardless.
+  const COMPACTION_TIMEOUT_MS = 15 * 60 * 1000;
   const compactionController = sessionId => {
     if (typeof sessionId !== 'string' || !sessionId) return undefined;
     const current = runningCompactions.get(sessionId);
     if (current) return current;
-    const entry = { controller: new AbortController(), startedAt: Date.now() };
+    const controller = new AbortController();
+    const entry = { controller, startedAt: Date.now(), timer: undefined, expired: false };
+    entry.timer = setTimeout(() => {
+      entry.expired = true;
+      controller.abort(new Error(`compaction exceeded ${Math.round(COMPACTION_TIMEOUT_MS / 60000)} minutes`));
+    }, COMPACTION_TIMEOUT_MS);
+    // Node keeps the process alive for a pending timer; this one is pure bookkeeping.
+    entry.timer.unref?.();
     runningCompactions.set(sessionId, entry);
     return entry;
+  };
+  const releaseCompaction = (sessionId, entry) => {
+    if (!entry) return;
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    if (runningCompactions.get(sessionId) === entry) runningCompactions.delete(sessionId);
+  };
+  /**
+   * Settle with `operation`, but reject as soon as `signal` aborts.
+   *
+   * `compactNow` runs a native transaction whose summarization may sit inside a
+   * stream read that never sees the abort. Without this race the caller waits
+   * forever, the compaction slot is never released, and every later compaction
+   * is refused — the UI shows "compacting" indefinitely. The losing operation
+   * keeps its own aborted signal and is left to unwind on its own.
+   * @param operation - the transaction to await.
+   * @param signal - cancellation signal for this compaction.
+   * @returns the operation's result, or rejects with the abort reason.
+   */
+  const raceAbort = (operation, signal) => {
+    if (signal.aborted) {
+      // The transaction still owns the session; let it unwind detached.
+      Promise.resolve(operation).catch(() => {});
+      return Promise.reject(signal.reason ?? new Error('compaction cancelled'));
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        Promise.resolve(operation).catch(() => {});
+        reject(signal.reason ?? new Error('compaction cancelled'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(operation).then(
+        value => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        error => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
   };
   const runCompaction = async (invocation, route) => {
     const backend = ctx.compaction;
@@ -609,7 +667,14 @@ export async function apply(ctx, config = {}) {
     try {
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         try {
-          const result = await engine.compactNow(invocation.agent, signal, invocation.commandId);
+          // Race the transaction against the abort signal. A stalled upstream can
+          // ignore the signal while an async iterator waits for its next frame,
+          // and `compactNow` would then never settle — the slot stays held and
+          // every later compaction is refused. Racing guarantees cancel returns.
+          const result = await raceAbort(
+            engine.compactNow(invocation.agent, signal, invocation.commandId),
+            signal,
+          );
           if (result === null) return { kind: 'success', text: '暂无可压缩的历史，请在对话积累后重试。' };
           // The history just changed, so the upstream cache built for the old
           // prompt prefix can never be hit again. Retire every rotated id this
@@ -622,7 +687,13 @@ export async function apply(ctx, config = {}) {
             sourceEventSeq: result.summarySeq,
           };
         } catch (error) {
-          if (signal.aborted) return { kind: 'error', text: '压缩已取消，历史保持不变。' };
+          if (signal.aborted) {
+            // Distinguish the watchdog from a user cancel: both abort, but only
+            // one of them means the user decided to stop.
+            return entry?.expired
+              ? { kind: 'error', text: `压缩超过 ${Math.round(COMPACTION_TIMEOUT_MS / 60000)} 分钟仍未完成，已中止，历史保持不变。可稍后重试，或更换摘要模型。` }
+              : { kind: 'error', text: '压缩已取消，历史保持不变。' };
+          }
           const summaryText = errorChain(error).join(' ');
           if (error?.code === 'summary' && TURN_LIMIT_PATTERN.test(summaryText) && route) {
             invalidateRotatedId(`${route.provider}\n${route.model}\ncompaction`);
@@ -659,7 +730,7 @@ export async function apply(ctx, config = {}) {
     } finally {
       // Always release the slot, or a finished compaction would block the next
       // one and leave a stale cancel target behind.
-      if (entry && runningCompactions.get(sessionId) === entry) runningCompactions.delete(sessionId);
+      releaseCompaction(sessionId, entry);
     }
   };
   const handler = invocation => {
@@ -758,6 +829,18 @@ export async function apply(ctx, config = {}) {
   // reaches the ceiling instead: the next request then carries far fewer
   // assistant turns, which is the only thing the limit actually reads.
   const autoCompactPending = new WeakSet();
+  // A failed automatic compaction must back off. Without this every idle
+  // transition re-offers the same unshrinkable history, so one paid summary
+  // request is spent per turn and the session looks permanently "compacting".
+  const autoCompactCooldown = new WeakMap();
+  const AUTO_COMPACT_COOLDOWN_MS = 5 * 60 * 1000;
+  const AUTO_COMPACT_MAX_COOLDOWN_MS = 60 * 60 * 1000;
+  const noteCompactionFailure = session => {
+    const previous = autoCompactCooldown.get(session);
+    const failures = (previous?.failures ?? 0) + 1;
+    const backoff = Math.min(AUTO_COMPACT_COOLDOWN_MS * 2 ** (failures - 1), AUTO_COMPACT_MAX_COOLDOWN_MS);
+    autoCompactCooldown.set(session, { until: Date.now() + backoff, failures });
+  };
   const countModelTurns = messages => (messages ?? []).reduce((n, message) => (
     n + (message.role === 'assistant' ? 1 : 0)
   ), 0);
@@ -808,11 +891,18 @@ export async function apply(ctx, config = {}) {
     // its own limits, so compacting for them would spend tokens for nothing.
     if (!isAutoCompactEndpoint(provider)) return undefined;
     if (countModelTurns(agent.session.deriveMessages()) < AUTO_COMPACT_TURNS) return undefined;
+    // Back off after a failure: the history is unchanged, so retrying
+    // immediately would buy the same rejection again.
+    const cooldown = autoCompactCooldown.get(agent.session);
+    if (cooldown !== undefined && Date.now() < cooldown.until) return undefined;
     autoCompactPending.add(agent);
     try {
       const controller = new AbortController();
       const invocation = { agent, signal: controller.signal, rawInput: '', commandId: undefined };
-      return await runCompaction(invocation, savedRoute);
+      const result = await runCompaction(invocation, savedRoute);
+      if (result?.kind === 'success') autoCompactCooldown.delete(agent.session);
+      else noteCompactionFailure(agent.session);
+      return result;
     } finally {
       autoCompactPending.delete(agent);
     }
